@@ -2,17 +2,19 @@
 
 为 DeepSeek Harness 会话底部的模型 / 思考等级选择器提供**可切换外观**的纯 UI 插件。
 
-对话输入框右下角那个「模型 · 档位」，默认长官方那样；装上这个插件，它可以变成六种滑杆皮肤之一。推理等级始终来自系统模型目录——插件只改外观，不写配置、不自建档位。
+对话输入框右下角那个「模型 · 档位」，可以保留官方外观，也可以变成六种滑杆皮肤之一（首次安装默认是 Codex 滑杆）。推理等级始终来自系统模型目录——插件只改外观，不写配置、不自建档位。
 
-**兼容性：DeepSeek Harness `0.2.1-rc.2` 及以上**（`package.json` 的 `engines.dsh` 已声明，依赖该版本起的 `conversation.input.model.label` 子插槽与目录推理档位数据）。
+**兼容性：DeepSeek Harness `0.3.0-rc.4` 及以上**（`package.json` 的 `engines.dsh` 已声明，基线为 `0.3.0-rc.4`）。插件不锁死后续版本：运行时会探测官方公开契约，若未来 DSH 改变接口导致插件无法安全接管座位，会自动让位给官方模型选择器而不会让页面崩溃；契约与降级策略见 [`docs/compat.md`](docs/compat.md)。
 
 ## 特性
 
 - **六种滑杆视觉**：Codex / 能量充能 / 曲率跃迁 / 量子纠缠 / 鲸鱼娘 / 梁圣，切换即时生效。
 - **六套档位配色**：Codex / 极光 / 暖阳 / 深海 / 霓虹 / 莫兰迪，也可以逐档点色板自定义。
-- **模型菜单对齐官方规格**：246px 窄卡、无框搜索、分组标题吸顶、选中只留勾、悬停纯 CSS（划过不重绘、不卡顿）。
-- **推理等级吃官方数据**：每次打开重算 `catalog.reasoningFor()`，官方界面里改的自定义档位立即跟上；模型页顶部有「推理等级 → 当前档位」入口。
-- **点击即时生效**：乐观更新，点完立刻收菜单换名字，失败自动回退。
+- **模型菜单对齐官方规格**：246px 窄卡、带浅黑描边与 focus ring 的搜索框、分组标题吸顶、选中只留勾、悬停纯 CSS（划过不重绘、不卡顿）；鲸鱼娘 / 梁圣的提供商标题改为静态纯文字，不吸顶、不铺底，避免压住滚动行。
+- **推理等级吃官方数据**：直接从官方 `ModelDirectory` 快照的 `model.reasoning` 渲染；`Default` 项、off 隐藏、`retainedEffort` 与显示名规则都跟随官方，官方界面里改的自定义档位立即跟上。
+- **选择全部走官方，交互不等待往返**：只调用官方 `directory.load()` / `directory.select()`。选择一发出即用最新意图做即时预览；官方单次选择往返较慢时，等待期间仍可继续拖/点，插件只在 UI 侧保留一个在途请求并把中间值合并为最新一次（不设超时，不自建成功/失败状态），确认后由官方 `state.current` 接管，失败自动回退并提示（writer-held 有专用文案）。不显示转圈，只用 `aria-busy`；选模型只发 `{provider, model}`，点击即收起；选档位才带 `reasoningEffort`（Default 省略），切换成功后弹层保持打开。
+- **键盘、焦点与无障碍**：打开浮层自动聚焦（搜索框 / 当前模型 / 滑条）；搜索用 `↑/↓` 移高亮、`Enter/Tab` 选定；`Esc`/`Shift+Tab` 先退出详情页再关闭，并把焦点还给对应触发器；触发器 `aria-label` 区分加载中 / 未选择 / 当前模型+档位，`aria-controls`、`aria-expanded`、`aria-busy`、菜单/选项角色与 `aria-checked` 完整。模型菜单的中英文文案走插件 locale（`zh`/`en`）。
+- **官方扩展槽与角标兼容**：`conversation.input.model.label`（未提供扩展时按官方语义渲染 `model.badge`）、`options` 与 `pane`（如 Agent Teams 的「使用智能体团队」开关与设置面板）都可在皮肤内使用；遇到无法安全承载的官方贡献会抛错让位给官方选择器，不占着槽位吞功能。
 - 浅色 / 深色主题自适应，跟随 DSH 的 `data-ds-dark-theme`。
 
 ## 截图
@@ -39,7 +41,7 @@
 
 ## 安装
 
-> 前置：DeepSeek Harness **0.2.1-rc.2 及以上**。仓库里带的是**预构建好的 `client.js`**，装完即用，**不需要编译、不需要装 Node**。
+> 前置：DeepSeek Harness **0.3.0-rc.4 及以上**。仓库里带的是**预构建好的 `client.js`**，装完即用，**不需要编译、不需要装 Node**。
 >
 > 下面四种方式任选其一。
 
@@ -91,7 +93,7 @@ dsh plugin --profile desktop add "link:D:/Apps/dsh-thinking-bar"
 
 ### 装好后
 
-打开 **设置 → 思考等级栏**，把「形态」切到 `Codex 滑杆`；输入框右下角的模型边上就会变成可点的「模型 · 档位」。
+首次安装默认就是 `Codex 滑杆`；如果你之前切到了「官方」，到 **设置 → 思考等级栏** 把「形态」改回 `Codex 滑杆` 即可。输入框右下角的模型边上会变成可点的「模型 · 档位」。
 
 ## 卸载
 
@@ -108,7 +110,7 @@ dsh plugin --profile desktop add "link:D:/Apps/dsh-thinking-bar"
 
 **设置 → 思考等级栏**：
 
-- **形态**：`官方`（默认，不接管任何座位）/ `Codex 滑杆`（接管输入框右侧那个座位）。
+- **形态**：`Codex 滑杆`（默认，接管输入框右侧那个座位）/ `官方`（不接管任何座位）。
 - **滑杆视觉**：六选一。
 - **档位配色**：六套预设，或逐档点色板自定义。
 
@@ -119,7 +121,10 @@ dsh plugin --profile desktop add "link:D:/Apps/dsh-thinking-bar"
 ```bash
 node tools/build-plugin.mjs    # 由 lib/ui.js + 素材 + plugin-client-body.js 生成 client.js
 node --check lib/ui.js         # UI 内核语法检查
+node test/run-smoke.mjs        # 8 套 smoke、95 条断言（不需要浏览器）
 ```
+
+各套测试分别覆盖：`smoke-compat` 运行时契约探测、`smoke-corner-shape` 超椭圆圆角、`smoke-effort-levels` 空档位缓存、`smoke-extension-slots` 官方 label/options/pane、`smoke-level-mapping` 梁圣/鲸鱼娘固定槽位、`smoke-official-actions` 提交语义与键盘/ARIA/搜索/locale、`smoke-seat-compat` 让位与自愈、`smoke-slider-visual` 六套视觉与主题/reduced-motion。
 
 独立 HTML 预览（不需要 DSH）：[`preview/index.html`](preview/index.html)，双击即可。预览与插件共用 `lib/ui.js` 外观内核。
 

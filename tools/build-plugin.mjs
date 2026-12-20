@@ -35,6 +35,7 @@ for (const file of assetFiles) {
 }
 
 const core = fs.readFileSync(path.join(root, 'lib', 'ui.js'), 'utf8')
+const compat = fs.readFileSync(path.join(root, 'lib', 'compat.js'), 'utf8')
 const body = fs.readFileSync(path.join(root, 'plugin-client-body.js'), 'utf8')
 
 const output =
@@ -46,8 +47,11 @@ const output =
   `    const React = require('react');\n` +
   `    const h = React.createElement;\n` +
   `    /* ---- shared thinking-bar UI core (kept in sync with preview/lib/ui.js) ---- */\n` +
+  `    ;\n` +
   core +
-  `\n    /* ---- inlined theme assets ---- */\n` +
+  `\n    ;\n    /* ---- compatibility guard (offline-testable, UMD) ---- */\n` +
+  compat +
+  `\n    ;\n    /* ---- inlined theme assets ---- */\n` +
   `    const ASSETS = ${JSON.stringify(assets)};\n` +
   `    /* ---- plugin client body ---- */\n` +
   body +
