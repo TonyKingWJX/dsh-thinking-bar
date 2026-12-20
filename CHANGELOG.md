@@ -1,5 +1,40 @@
 # 更新日志
 
+## 1.0.8 — 2026-12-20
+
+**可读性与外观修正**
+
+- 模型搜索框加回明确输入框样式：0.5px 中性浅黑描边 + 轻底色 + 顶部内高光；`focus-within` 时只把同一条 0.5px 描边从 18% 加深到 38%，不加外圈高光、也不用主题紫色/强调色；清除按钮仍保留原位。搜索框不再是一行无边框的灰字。
+- 鲸鱼娘 / 梁圣的提供商分组标题改为**静态纯文字**：不吸顶、无背景、无胶囊、无 blur，只保留主题强调色与贴合主题底色的柔和 text-shadow。全宽色带和透明胶囊都会在滚动时压住或透出相邻行，造成重叠；这一次彻底移除吸顶层，其他四套主题保持实色吸顶底。
+- 设置左侧「思考等级栏」的自定义星形图标改走官方 `settings.section.icon` 槽，与 `settings.section` 使用同一个 id `dsh-thinking-bar`；删除旧的 DOM 打标记 + `::before` 方案，解决宿主把图标包在 span 里导致「星形 + 齿轮」双图标的问题，也不再有 MutationObserver/样式注入。
+- smoke 增补 3 条断言（搜索框样式、图片主题静态标题、图标槽注册）；当前 8 套共 95 条断言全过。
+
+### 动画与交互补充
+
+**弹层与切换动画优化**
+
+- 弹层补回并加强开合动画：入场 `teff-card-in .22s cubic-bezier(.16,1,.3,1)`（淡入 + 6px 上浮 + 0.975→1 缩放）；关闭时 `ModelSeat` 用 `popupPresent` 多保留 160ms，播 `teff-card-out .15s`（淡出 + 4px 下沉 + 0.98 缩放）再卸载，期间 `pointer-events:none` / `aria-hidden`，重新打开会取消退场；`prefers-reduced-motion` 下不等待。
+- 档位页 ↔ 模型页 ↔ 详情页切换新增 `.teff-paneStage` 轻量入场（0.2s 淡入 + 3px 上浮）；按 pane（详情按标题）作 key，只在真正换页时播一次，搜索/选择/状态刷新不重播。外层卡片不重播入场。
+- 换名动画（大字档位、底部档位/模型名、弹层模型名）去掉 `filter: blur`，改为纯 `opacity` + `translate3d` + 微缩放，避免每帧重绘大字导致掉帧。
+- 触发器 chevron 由 `data-open` 驱动 180° 旋转（0.18s）。
+- 补充动画回归断言：`smoke-slider-visual` 新增 2 条、`smoke-official-actions` 新增 1 条；当前 8 套 smoke 共 92 条断言全过。
+
+### DSH 0.3.0-rc.4+ 全面适配
+
+**适配 DeepSeek Harness 0.3.0-rc.4+（仅 UI / 动画，状态与提交全部交还官方）**
+
+- 兼容基线升到 `0.3.0-rc.4`：`engines.dsh` 改为 `>=0.3.0-rc.4`；目录、当前选择、待定、错误、`retainedEffort` 全部只读官方 `ModelDirectory` 快照，不再访问私有的 `directory.catalog`。新增 `lib/compat.js` 运行时契约探测：目录未就绪或形状不符时让位官方选择器，形状正常但暂时失败时带配额自愈。
+- 档位只认官方 `model.reasoning`：`efforts[]` / `defaultEffort` 原样使用；仅在「有 reasoning 且没有 defaultEffort」时提供 Default 格；`reasoning === undefined` 时显示 `retainedEffort` 或隐藏档位，不跨模型沿用旧档；`deepseek-account` / `deepseek-official` 的 off 按官方规则隐藏（除非它是默认档）；普通会话与可继续子代理都可用。
+- 提交只走官方 `directory.load()` / `directory.select()`：选模型只发 `{provider, model}`（不替 Host 填 `defaultEffort`）；具体档位才带 `reasoningEffort`，Default / 不在官方列表的档位省略该字段；选当前项不重复提交。目录加载错误在菜单内重试，选择失败只 Toast（`session/writer-held` 用专用文案）。
+- 交互：选择一发出立即预览；官方单次 `selectModel` 本机实测约 1.7s 且 Host 对同一会话串行排队，因此 UI 侧只保留一个在途请求、等待期间继续可拖/点并把中间值合并为最新一次（不设超时、不自建成功/失败状态）；待定只用于 `aria-busy`，不显示转圈、不禁用控件（composer `locked` 除外）；选模型点击即收起并归还焦点，档位切换保持弹层打开，失败自动回退并 Toast。
+- 官方扩展槽：`conversation.input.model.label`（未提供贡献时按官方语义渲染 `model.badge`，trigger 在前、menu/option 在后，文案走 `resolveText`）、`options` 与 `pane`（如 Agent Teams 开关与详情页）可在皮肤内使用；遇到无法承载的 `inject.hooks/keyedHooks` / store 贡献时抛错让位官方选择器。
+- 键盘与无障碍：打开浮层聚焦搜索框 / 当前模型 / 滑条 / 详情返回键；模型页 `↑/↓` 移高亮、`Enter/Tab` 选定，焦点在模型行时 `Tab` 选定该行；`Esc` / `Shift+Tab` 先退详情页再关闭并把焦点还给对应触发器；再点同一触发器收起。补全 `aria-controls` / `aria-expanded` / `aria-busy`、触发器的加载中 / 未选择 / 模型 / 模型+档位 `aria-label`、`menuitemradio` + `aria-checked`、滑条可读档位值。
+- 搜索对齐官方分层：`name`/`id` 做 fuzzy（前缀 > 连续子串 > 词首起的子序列），`description` 只做连续子串；空格分隔的多词全部命中；同分保持目录顺序；仅总数 > 4 显示搜索。
+- 文案本地化：模型座菜单的搜索、空态、刷新、重试、错误、推理开关、重置与触发器 aria 改走插件 locale（`zh` / `en`）；设置页说明仍为中文。
+- 视觉与主题：保留六套视觉（Codex / 能量充能 / 曲率跃迁 / 量子纠缠 / 鲸鱼娘 / 梁圣）与六套配色、自定义七色、4/5/7 档与 Default 的固定槽位映射；鲸鱼娘 / 梁圣卡片重映射 `--dsw-alias-label-* / bg-module-platform / interactive-bg-hover / state-*` 到 `--teff-*`，浅色宿主下模型行、官方 options/pane、错误行也不再出现深字压深底；新状态沿用主题变量；`prefers-reduced-motion` 额外覆盖图标、重置、档位文字、刻度、标签与新控件过渡；补上 `searchClear` / `alertRetry` 的 `focus-visible`。
+- 修复构建脚本：`lib/ui.js` 的 UMD 结尾与 `lib/compat.js` 开头直接拼接会被解析成连续调用，导致 `client.js` import failed（`(intermediate value)(...) is not a function`）；拼接边界补分号并重建 `client.js`。
+- 测试：新增 `smoke-compat`、`smoke-extension-slots`、`smoke-official-actions` 等契约测试并更新其余套件；新增 `test/run-smoke.mjs` 一键跑 8 套 smoke（共 89 条断言），全部源码级、不需要浏览器；`node --check client.js` 与 Node VM 载入模拟（factory 返回 `{inject, apply}`）通过。`docs/acceptance.md` 记录自动验证与用户实测项。
+
 ## 1.0.7 — 2026-10-21
 
 **修复**

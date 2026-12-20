@@ -1,6 +1,6 @@
 {
   "name": "dsh-thinking-bar",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "description": "Switchable model/reasoning UI for the DSH composer; reasoning levels come from the system model catalog.",
   "type": "module",
   "keywords": [
@@ -22,7 +22,11 @@
   },
   "author": "TonyKingWJX (https://github.com/TonyKingWJX)",
   "engines": {
-    "dsh": ">=0.2.1-rc.2"
+    "dsh": ">=0.3.0-rc.4"
+  },
+  "scripts": {
+    "build": "node tools/build-plugin.mjs",
+    "test": "node test/run-smoke.mjs"
   },
   "icon": "./icon-v2.svg",
   "exports": {

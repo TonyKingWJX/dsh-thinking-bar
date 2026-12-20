@@ -2,6 +2,7 @@
  * inlined theme assets into window.__ModuleLoader__.load(...). */
 
 const CORE = globalThis.THINKING_UI_CORE
+const COMPAT = globalThis.THINKING_COMPAT
 const UI = CORE.createThinkingUI(React)
 // react-dom 不是必需依赖：拿不到就退回"浮层留在原位"的老做法。
 let ReactDOM = null
@@ -11,10 +12,13 @@ try {
   ReactDOM = null
 }
 const NS = 'thinking-bar'
+// 与官方 ModelSelect 的 OFF_HIDDEN_PROVIDERS 一致：这两个提供方默认不列 off，
+// 除非 off 本身就是模型的 defaultEffort。
+const OFF_HIDDEN_PROVIDERS = new Set(['deepseek-account', 'deepseek-official'])
 // 目录未就绪时**不再**返回占位目录。原因见 seat.inject 里的注释：占位会让本条目
 // 继续占着 single 槽的 winner 却渲染 null，芯片整块空白、官方那条还被挡在后面。
 // 官方 label 子插槽的渲染失败不应该拖垮整个模型菜单。
-class ModelLabelBoundary extends React.Component {
+class SlotContributionBoundary extends React.Component {
   constructor(props) {
     super(props)
     this.state = { failed: false }
@@ -23,7 +27,7 @@ class ModelLabelBoundary extends React.Component {
     return { failed: true }
   }
   componentDidCatch(error) {
-    console.warn('[dsh-thinking-bar] model label failed:', error)
+    console.warn('[dsh-thinking-bar] model menu contribution failed:', error)
   }
   render() {
     return this.state.failed ? this.props.fallback : this.props.children
@@ -259,8 +263,8 @@ function SettingsSection(props) {
       'p',
       { className: 'tb-intro tb-compat' },
       '兼容 ',
-      React.createElement('span', { className: 'tb-nowrap' }, 'DeepSeek Harness 0.2.1-rc.2'),
-      ' 及以上。'
+      React.createElement('span', { className: 'tb-nowrap' }, 'DeepSeek Harness 0.3.0-rc.4'),
+      ' 及以上；后续版本运行时探测，不兼容自动让位官方选择器。'
     ),
     React.createElement('div', { className: 'tb-stage' }, card),
     field(
@@ -403,34 +407,92 @@ function OfficialPreview(props) {
 function ModelSeat(props) {
   const prefs = usePrefs()
   const tone = useTone()
-  const state = React.useSyncExternalStore(
+  // 模型/档位相关文案走插件自己的 locale 资源（zh/en），不再把中文判定写死在 UI 里。
+  const translate = typeof props.translate === 'function' ? props.translate : null
+  const seatLabels = React.useMemo(
+    function () {
+      const read = function (key, fallback) {
+        if (!translate) return fallback
+        try {
+          const value = translate(key)
+          return typeof value === 'string' && value ? value : fallback
+        } catch (error) {
+          return fallback
+        }
+      }
+      return {
+        retry: read('seat.retry', '重新加载'),
+        effort: read('seat.effort', '推理等级'),
+        search: read('seat.search', '搜索模型…'),
+        clearSearch: read('seat.clearSearch', '清除搜索'),
+        refreshing: read('seat.refreshing', '正在刷新模型列表…'),
+        loadFailed: read('seat.loadFailed', ' 加载失败：'),
+        modelFallback: read('seat.modelFallback', '模型'),
+        models: read('seat.models', '模型'),
+        noModels: read('seat.noModels', '暂无可用模型'),
+        noMatches: read('seat.noMatches', '没有匹配的模型。'),
+        menu: read('seat.menu', '模型与推理等级'),
+        back: read('seat.back', '返回'),
+        powerOff: read('seat.powerOff', '关闭推理（回到 Default）'),
+        powerOn: read('seat.powerOn', '开启推理（最低档）'),
+        reset: read('seat.reset', '重置为 Default（跟随 provider 默认）'),
+        resetTitle: read('seat.resetTitle', '重置为 Default'),
+        noEfforts: read('seat.noEfforts', '该模型没有推理档位，可切换其他模型。'),
+        switchPrefix: read('seat.switchPrefix', '切换到「'),
+        switchSuffix: read('seat.switchSuffix', '」'),
+        sliderAria: read('seat.sliderAria', '推理强度'),
+        account: read('seat.account', 'DeepSeek 账号'),
+        triggerLoading: read('trigger.loading', '正在加载模型…'),
+        triggerFallback: read('trigger.fallback', '请选择模型'),
+        triggerAria: read('trigger.aria', '选择模型，当前 {model}'),
+        triggerAriaEffort: read(
+          'trigger.ariaEffort',
+          '选择模型，当前 {model}，推理等级 {effort}'
+        ),
+        triggerEffortAria: read('trigger.effortAria', '选择推理等级，当前 {effort}'),
+        triggerNone: read('trigger.none', '无')
+      }
+    },
+    [translate]
+  )
+  // 订阅与读取函数保持稳定：否则每次渲染 useSyncExternalStore 都会退订再重订。
+  const subscribeDirectory = React.useCallback(
     function (listener) {
       return props.directory.subscribe(listener)
     },
-    function () {
-      return props.directory.getSnapshot()
-    },
-    function () {
-      return props.directory.getSnapshot()
-    }
+    [props.directory]
   )
+  const readDirectory = React.useCallback(
+    function () {
+      return COMPAT.readSnapshot(props.directory)
+    },
+    [props.directory]
+  )
+  const state = React.useSyncExternalStore(subscribeDirectory, readDirectory, readDirectory)
   const openState = React.useState(false)
   const open = openState[0]
   const setOpen = openState[1]
+  // 关闭时先保留弹层 160ms 播完退场动画再卸载；open 仍是唯一的交互状态。
+  const popupPresentState = React.useState(false)
+  const popupPresent = popupPresentState[0]
+  const setPopupPresent = popupPresentState[1]
+  const exitTimerRef = React.useRef(null)
   const paneState = React.useState('effort')
   const pane = paneState[0]
   const setPane = paneState[1]
+  // 官方 conversation.input.model.pane 的 keyed 详情页（例如 Agent Teams 设置）。
+  const detailPaneState = React.useState(null)
+  const detailPane = detailPaneState[0]
+  const setDetailPane = detailPaneState[1]
   const fixedState = React.useState(null)
   const fixedPos = fixedState[0]
   const setFixedPos = fixedState[1]
-  const errorState = React.useState(null)
-  const localError = errorState[0]
-  const setLocalError = errorState[1]
-  // 选模型时菜单立刻收起，失败信息用轻提示兜住（否则要等 select 往返，
-  // 点击手感就是"点了半天没反应"）。
+  // 提交结果由官方 directory.select() 的 RemoteResult 决定：失败用轻提示，
+  // 目录加载失败由官方 state.error 在菜单内显示（与官方语义一致）。
   const toastState = React.useState(null)
   const toast = toastState[0]
   const setToast = toastState[1]
+  const toastSeqRef = React.useRef(0)
   React.useEffect(
     function () {
       if (!toast) return undefined
@@ -443,28 +505,70 @@ function ModelSeat(props) {
     },
     [toast]
   )
+  // 官方子槽贡献可能晚于本座位注册/动态增删；变更时强制重算本地 outlet。
+  const slotRevisionState = React.useState(0)
+  const setSlotRevision = slotRevisionState[1]
+  React.useEffect(
+    function () {
+      if (typeof props.subscribeSlots !== 'function') return undefined
+      return props.subscribeSlots(function () {
+        setSlotRevision(function (value) {
+          return value + 1
+        })
+      })
+    },
+    [props.subscribeSlots]
+  )
   const rootRef = React.useRef(null)
   // 浮层的宿主节点（挂到 body 上），用于判断"点到外面了吗"。
   const portalRef = React.useRef(null)
+  const modelTriggerRef = React.useRef(null)
+  const effortTriggerRef = React.useRef(null)
+  const menuId = 'teff-model-menu'
+  // 关闭后把焦点交还给对应触发器（Esc / Shift+Tab / 选中模型）。
+  const focusTrigger = React.useCallback(function (which) {
+    const preferred = which === 'effort' ? effortTriggerRef.current : modelTriggerRef.current
+    const target = preferred || modelTriggerRef.current || effortTriggerRef.current
+    try {
+      if (target && typeof target.focus === 'function') target.focus({ preventScroll: true })
+    } catch (error) {
+      /* focus best-effort; DOM may have been detached */
+    }
+  }, [])
+  // 与官方 ModelSelect 的 lastActionRef 同义：加载失败显示菜单内错误条，
+  // 选择失败只弹 Toast，不把 directory 同时写入的 state.error 露成加载错误。
+  const lastActionRef = React.useRef('load')
+  // 最新一次选择优先。官方 selectModel 一次往返实测约 1.7s，Host 还会把同一会话的
+  // 选择请求串行排队，所以等待期间继续拖动/点选时只在 UI 侧保留在途请求与最新意图，
+  // 中间值合并掉；requestedPreview 只负责显示预览，最终状态仍只认官方 store 与
+  // RemoteResult，不设超时，也不自建成功/失败状态。
+  const requestSeqRef = React.useRef(0)
+  const inFlightRef = React.useRef(false)
+  const queuedRef = React.useRef(null)
+  const requestPreviewState = React.useState(null)
+  const requestedPreview = requestPreviewState[0]
+  const setRequestedPreview = requestPreviewState[1]
 
-  // 乐观选择：点完就先把名字换过去、菜单收起，真正的 select 在后台跑。
-  // 失败再退回原样并弹提示——这样点击永远是"立刻有反应"，不用盯着转圈。
-  const optimisticState = React.useState(null)
-  const optimistic = optimisticState[0]
-  const setOptimistic = optimisticState[1]
-  // 乐观值的产生时间：目录迟迟没追上来时用它兜底回退，避免芯片一直显示错名字。
-  const optimisticAtState = React.useState(0)
-  const setOptimisticAt = optimisticAtState[1]
-  const optimisticAt = optimisticAtState[0]
-  // 每次打开面板都强制重算一次：官方的推理等级可以在它自己的界面里改，
-  // catalog 变了不一定带来目录快照变化，靠这个 tick 保证拿到的是最新档位。
-  const tickState = React.useState(0)
-  const setTick = tickState[1]
-  // 上次主动刷新目录的时间（毫秒），避免每次打开面板都把 provider 探测排一遍。
-  const lastLoadRef = React.useRef(0)
-
-  const groups = state.groups || []
-  const current = optimistic || state.current
+  // 官方 ModelDirectory 快照是唯一数据源：模型、推理元数据、默认档与保留档位名
+  // 全部在渲染时现取，不缓存上一帧、不访问 directory.catalog 等私有字段。
+  //
+  // 显示层即时预览：有尚未轮到提交的最新意图（requestedPreview）时先显示它；
+  // 否则用官方 state.pending（directory.select() 写入的待确认选择）；确认后回落到
+  // state.current。失败时预览清空并回退到官方 current，最终状态仍只认官方。
+  const groups = state.groups
+  const previewSelection = requestedPreview || state.pending
+  const previewGroup =
+    previewSelection &&
+    groups.find(function (item) {
+      return item.id === previewSelection.provider
+    })
+  const previewModel =
+    previewGroup &&
+    previewGroup.models.find(function (item) {
+      return item.id === previewSelection.model
+    })
+  const current =
+    previewSelection && previewModel ? previewSelection : state.current
   const group =
     current &&
     groups.find(function (item) {
@@ -475,134 +579,89 @@ function ModelSeat(props) {
     group.models.find(function (item) {
       return item.id === current.model
     })
-  // 思考等级的**唯一事实来源**是 DSH：座位 face 透传的 props.reasoning 就是
-  // 官方 catalog.reasoningFor()。它返回什么就渲染什么，包括 undefined ——
-  // undefined 的意思是「这个模型没有推理能力」，例如用户在模型设置里把推理等级
-  // 关掉了。只有这个函数压根不可用（不是函数 / 抛错）时才退回快照里的
-  // model.reasoning，因为那时的 undefined 是「不知道」，不是「没有」。
-  let reasoning
-  let authoritative = false
-  if (typeof props.reasoning === 'function' && current) {
-    try {
-      reasoning = props.reasoning(current)
-      authoritative = true
-    } catch (error) {
-      reasoning = undefined
+  // 与官方 ModelSelect 同款：只有当前选择确实存在于目录中才有 currentChoice；
+  // reasoning 为 undefined 表示「官方没有为该模型公布推理元数据」，不是可桥接的抖动。
+  const hasCurrentChoice = !!(current && model)
+  const reasoning = hasCurrentChoice ? model.reasoning : undefined
+  const defaultEffort = reasoning ? reasoning.defaultEffort : undefined
+  const allLevels = reasoning && Array.isArray(reasoning.efforts) ? reasoning.efforts : []
+  const hidesOff = hasCurrentChoice && OFF_HIDDEN_PROVIDERS.has(current.provider)
+  const levels = hidesOff
+    ? allLevels.filter(function (level) {
+        return !!level && (level.id !== 'off' || level.id === defaultEffort)
+      })
+    : allLevels
+  // 官方 effortChoices：模型公布 reasoning 且没有 defaultEffort 时才提供 Default 项；
+  // 即使 efforts 为空，Default 仍是官方给出的选项，因此不再要求 levels 非空。
+  const canFollowDefault = !!reasoning && defaultEffort === undefined
+  const liveLevels = CORE.withDefaultLevel(levels, canFollowDefault)
+  // 官方有效档位：显式档位 ?? 模型默认档（nullish，不用 || 吞掉空串）。
+  const effectiveEffort = hasCurrentChoice
+    ? current.reasoningEffort !== undefined && current.reasoningEffort !== null
+      ? current.reasoningEffort
+      : defaultEffort
+    : undefined
+  const effort =
+    canFollowDefault && effectiveEffort === undefined
+      ? CORE.DEFAULT_LEVEL_ID
+      : effectiveEffort
+  let effortIndex = -1
+  let effortName
+  if (hasCurrentChoice) {
+    if (reasoning === undefined) {
+      // 官方触发器在元数据缺失时只展示目录保留的可读档位名。
+      effortName = state.retainedEffort
+    } else if (effectiveEffort === undefined) {
+      effortIndex = liveLevels.findIndex(function (level) {
+        return level.id === CORE.DEFAULT_LEVEL_ID
+      })
+      effortName = 'Default'
+    } else {
+      effortIndex = liveLevels.findIndex(function (level) {
+        return level.id === effectiveEffort
+      })
+      if (effortIndex >= 0) {
+        effortName = CORE.displayLabelOf(liveLevels, effortIndex, prefs.visual === 'liang')
+      } else {
+        // 官方按完整 efforts 找显示名；被隐藏的已保存档位（例如 on 版的 off）
+        // 仍显示它的官方 name，找不到才原样回退 effectiveEffort。
+        const officialLevel = allLevels.find(function (level) {
+          return level && level.id === effectiveEffort
+        })
+        effortName = officialLevel && officialLevel.name !== undefined ? officialLevel.name : effectiveEffort
+      }
     }
   }
-  if (!authoritative) reasoning = model && model.reasoning
-  const levels = (reasoning && reasoning.efforts) || []
-  // 宿主刷新目录/模型版本更新时，efforts 会有一帧变成空数组（实测 2026-10-17）。
-  // 那一帧直接按空数组渲染，滑条会塌掉，所以沿用上一帧——但**只限同一个模型**。
-  // 以前这里不区分模型，切到一个没有档位的模型时就把上一个模型的档位顶上来，
-  // 于是关掉推理的模型上还能点出一个并不存在的 low，提交后被 Host 拒掉。
-  // 另外「DSH 说没有推理能力」（reasoning 为 undefined）不桥接：那是明确答复。
-  const modelKey = current ? current.provider + '/' + current.model : ''
-  const levelsRef = React.useRef({ key: modelKey, levels: [] })
-  if (levels.length) levelsRef.current = { key: modelKey, levels: levels }
-  const transientEmpty = authoritative && !!reasoning && levels.length === 0
-  const rawLevels =
-    levels.length > 0
-      ? levels
-      : transientEmpty && levelsRef.current.key === modelKey
-        ? levelsRef.current.levels
-        : []
-  const fallbackEffort = reasoning ? reasoning.defaultEffort : undefined
-  // 官方只在模型没有 defaultEffort 时才给"provider 默认"那一行空值项
-  // （docs/official-ui-notes.md:297-312）；有 defaultEffort 的模型官方不插，
-  // 我们也不插，芯片文字直接走 defaultEffort 对应的那个真实档位。
-  const canFollowDefault = rawLevels.length > 0 && fallbackEffort === undefined
-  const liveLevels = CORE.withDefaultLevel(rawLevels, canFollowDefault)
-  const rawEffort = (current && current.reasoningEffort) || fallbackEffort
-  // 空档位（没选过，或 provider 明确交回默认）落到 Default 那一格上。
-  // 不用空串/null 当哨兵：indexOfLevel 是严格比较，会和"真没有档位"混在一起。
-  const effort =
-    canFollowDefault && (rawEffort === undefined || rawEffort === null || rawEffort === '')
-      ? CORE.DEFAULT_LEVEL_ID
-      : rawEffort
-  const effortIndex = liveLevels.findIndex(function (level) {
-    return level.id === effort
-  })
-  // 官方触发器在"模型有档位但还没选过"时显示 Default；这里直接给那一格的真实名字，
-  // 不再自己发明中文「默认」——两者语义相同，但用户看到的名字要和官方一致。
-  const effortName =
-    effortIndex >= 0
-      ? CORE.displayLabelOf(liveLevels, effortIndex, prefs.visual === 'liang')
-      : liveLevels.length
-        ? 'Default'
-        : undefined
   const colors = colorsFor(prefs.visual, prefs.palette, prefs.custom, tone)
   const fillColors = fillColorsFor(prefs.visual, prefs.palette, prefs.custom, tone)
   const effortColor =
     effortIndex >= 0 ? CORE.colorAt(liveLevels, effortIndex, colors) : undefined
-  const modelName = (model && model.name) || (current ? current.model : '模型')
-  // 乐观更新期间不转圈：名字已经先切过去了，再转圈只会显得慢。
-  // 切档位也走乐观值，所以正常路径上 busy 基本不会为真；
-  // 它现在只剩一个用途——目录还没给出任何档位时（liveLevels 为空）避免误操作。
-  const busy = state.pending !== null && !optimistic
-  const errorText = localError || (state.error && (state.error.message || String(state.error)))
-
-  // 乐观值是否已被目录采纳：切模型比 provider/model；切档位还必须再比 reasoningEffort。
-  // 少了后一项，只改档位时 provider/model 本来就相等，会被当成「目录已追上」而立刻撤掉，
-  // 显示又跳回旧档位——乐观更新等于没做。
-  //
-  // Default 这一格要特别处理：提交时不发 reasoningEffort，目录回给我们的就是
-  // undefined/空。若还按 === 硬比，Default 的乐观值一设上就立刻被判成"已追上"而撤掉，
-  // 芯片会先闪回旧档位再跳 Default，就是"点一下顿一下"。
-  // 所以两边都先归一：Default / 空 / null / undefined 一律折算成 null 再比。
-  const effortKeyOf = function (value) {
-    if (value === CORE.DEFAULT_LEVEL_ID) return null
-    if (value === undefined || value === null || value === '') return null
-    return value
-  }
-
-  const sameAsOptimistic = function (value, target) {
-    if (!value || !target) return false
-    if (value.provider !== target.provider) return false
-    if (value.model !== target.model) return false
-    if (target.reasoningEffort === undefined) return true
-    return effortKeyOf(value.reasoningEffort) === effortKeyOf(target.reasoningEffort)
-  }
-
-  // 官方目录追上来了就撤掉乐观值；追不上也要撤：
-  // select 已经落定（pending 为空）却始终没变成新值时，2.5 秒后回退到目录里的真值，
-  // 免得触发按钮一直挂着一个错名字。
-  React.useEffect(
-    function () {
-      if (!optimistic) return
-      if (sameAsOptimistic(state.current, optimistic)) {
-        setOptimistic(null)
-        return
-      }
-      if (state.pending !== null) return
-      const wait = Math.max(0, 2500 - (Date.now() - optimisticAt))
-      const timer = setTimeout(function () {
-        setOptimistic(function (value) {
-          return sameAsOptimistic(value, optimistic) ? null : value
-        })
-      }, wait)
-      return function () {
-        clearTimeout(timer)
-      }
-    },
-    [
-      state.current && state.current.provider,
-      state.current && state.current.model,
-      state.current && state.current.reasoningEffort,
-      state.pending,
-      optimistic,
-      optimisticAt
-    ]
-  )
-
+  // 与官方触发器一致：加载中用加载文案，未选中/不在目录中时用「请选择模型」占位。
+  const waitingModel = !hasCurrentChoice && state.status === 'loading'
+  const modelName = waitingModel ? '正在加载模型…' : hasCurrentChoice ? model.name : '请选择模型'
+  // 官方待定（directory 的 pending）；只用于 aria-busy，不再禁用控件或显示转圈。
+  // 选择已即时预览，继续操作由 requestSelection 合并成最新意图。
+  const busy = state.pending !== null
+  // 只有最近一次动作是加载时，才把官方 state.error 当作菜单内加载错误显示；
+  // 选择失败已经由 Toast 呈现。
+  const loadError =
+    lastActionRef.current === 'load' && state.error
+      ? state.error.message || String(state.error)
+      : undefined
 
   const place = React.useCallback(function () {
     const node = rootRef.current
     if (!node) return
     const rect = node.getBoundingClientRect()
-    setFixedPos({
+    const next = {
       right: Math.max(12, window.innerWidth - rect.right),
       bottom: Math.max(12, window.innerHeight - rect.top + 8)
+    }
+    // scroll 事件（捕获阶段）触发得很密；位置没变时返回同一个对象，避免无谓重渲染。
+    setFixedPos(function (previous) {
+      return previous && previous.right === next.right && previous.bottom === next.bottom
+        ? previous
+        : next
     })
   }, [])
 
@@ -616,7 +675,18 @@ function ModelSeat(props) {
         setOpen(false)
       }
       const closeKey = function (event) {
-        if (event.key === 'Escape') setOpen(false)
+        const isEscape = event.key === 'Escape'
+        const isBackTab = event.key === 'Tab' && event.shiftKey
+        if (!isEscape && !isBackTab) return
+        event.preventDefault()
+        if (pane === 'detail') {
+          setDetailPane(null)
+          setPane('model')
+          return
+        }
+        setOpen(false)
+        setDetailPane(null)
+        focusTrigger(pane === 'effort' ? 'effort' : 'model')
       }
       document.addEventListener('mousedown', closeOutside)
       document.addEventListener('keydown', closeKey)
@@ -629,7 +699,63 @@ function ModelSeat(props) {
         window.removeEventListener('scroll', place, true)
       }
     },
-    [open, place]
+    [open, place, pane, focusTrigger]
+  )
+
+  // 打开后把键盘焦点带进浮层：模型页由 ModelPane 聚焦搜索框/当前行，档位页聚焦滑条。
+  // 鼠标点开时程序化 focus 不会显示 :focus-visible 环；键盘用户则可以直接操作。
+  React.useEffect(
+    function () {
+      const host = portalRef.current
+      if (!open || !host) return
+      let target = null
+      if (pane === 'effort') target = host.querySelector('.teff-slider')
+      else if (pane === 'detail') target = host.querySelector('.teff-detailBack')
+      if (target && typeof target.focus === 'function') {
+        try {
+          target.focus({ preventScroll: true })
+        } catch (error) {
+          /* focus best-effort */
+        }
+      }
+    },
+    [open, pane, detailPane]
+  )
+
+  // open 仍是唯一的交互状态；关闭时让弹层多留一帧播退场动画，再卸载。
+  // 重新打开会取消退场计时；prefers-reduced-motion 下不等待。
+  React.useEffect(
+    function () {
+      if (exitTimerRef.current !== null) {
+        clearTimeout(exitTimerRef.current)
+        exitTimerRef.current = null
+      }
+      if (open) {
+        setPopupPresent(true)
+        return undefined
+      }
+      if (!popupPresent) return undefined
+      let reduce = false
+      try {
+        reduce = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+      } catch (error) {
+        reduce = false
+      }
+      exitTimerRef.current = setTimeout(
+        function () {
+          exitTimerRef.current = null
+          setPopupPresent(false)
+        },
+        reduce ? 0 : 160
+      )
+      return function () {
+        if (exitTimerRef.current !== null) {
+          clearTimeout(exitTimerRef.current)
+          exitTimerRef.current = null
+        }
+      }
+    },
+    [open, popupPresent]
   )
 
   if (!props.available) return null
@@ -638,7 +764,12 @@ function ModelSeat(props) {
   // 打开面板先算位置、再开、最后静默刷新目录：三者顺序不能换，
   // 反过来会在弹层动画期间同步拉目录，手感变成"点了半天才出来"。
   const openWith = function (nextPane) {
-    const now = Date.now()
+    // 同一块触发器再点一次收起来（对应官方单按钮 trigger 的 toggle）。
+    if (open && pane === nextPane) {
+      setOpen(false)
+      setDetailPane(null)
+      return
+    }
     // 先把定位算好再打开：浮层现在是 fixed + portal 到 body，
     // 晚一帧算位置会让它先闪一下在页面左下角。
     try {
@@ -647,145 +778,266 @@ function ModelSeat(props) {
       /* 拿不到 rect 就沿用上一次的位置 */
     }
     setPane(nextPane)
+    setDetailPane(null)
     setOpen(true)
-    setLocalError(null)
-    setTick(function (value) {
-      return value + 1
-    })
-    // 每次打开都向官方目录要一次最新数据。之前按"空列表或 30 秒过期"才拉，
-    // 结果是：在设置里刚加完模型/Provider，回来打开菜单看到的还是旧列表
-    // （宿主刷新 catalog 后不一定把新快照推给会话目录，得我们自己 load 一次）。
-    // load 是静默的：列表非空时不会显示"正在刷新模型列表"，也不会转圈。
-    lastLoadRef.current = now
+    reload()
+  }
+
+  // 每次打开都让官方 ModelDirectory 自己刷新目录；加载错误由官方 store 带回。
+  function reload() {
+    lastActionRef.current = 'load'
     try {
       props.load()
     } catch (error) {
-      /* 拉取失败不影响已经打开的列表，失败信息由目录状态自己带回 */
+      /* 拉取失败不影响已经打开的列表，失败信息由官方目录状态带回 */
     }
   }
 
-  // select() 若一直不 resolve，state.pending 会一直非空：写入永远悬着、乐观值
-  // 也永远等不到目录追上。给写入加一道超时：超时按失败上报，
-  // 让乐观值走回退分支，界面回到真值。
-  const COMMIT_TIMEOUT_MS = 10000
+  const showToast = function (message) {
+    toastSeqRef.current += 1
+    setToast({ seq: toastSeqRef.current, text: message })
+  }
 
-  const commit = function (selection, options) {
-    const surface = options && options.toast === true
-    const report = function (message) {
-      setLocalError(message)
-      if (surface) setToast(message)
+  // 与官方 ModelSelect 相同：writer-held 用官方专用提示，其余按
+  // `模型操作失败：{code}: {message}` 呈现，不自己推断或改写原因。
+  const formatActionError = function (result) {
+    const error = result && result.error
+    if (error && error.code === 'session/writer-held') {
+      return '当前会话已被占用，可能是其他正在运行的 DSH 导致的（如其他 dsh web、桌面端），请退出其他正在运行的 DSH 后重试。'
     }
-    setLocalError(null)
-    let promise
+    const detail =
+      error && error.message !== undefined
+        ? error.code !== undefined
+          ? error.code + ': ' + error.message
+          : String(error.message)
+        : error && error.code !== undefined
+          ? String(error.code)
+          : '切换失败'
+    return '模型操作失败：' + detail
+  }
+
+  // 只把官方 directory.select() 的 RemoteResult 当结果。请求在途时新操作只更新
+  // “最新意图”，当前请求结束后才把最新值交给官方；中间值合并掉，避免 Host 串行
+  // 队列里排一长串 1.7s 的请求。成功/失败仍只由官方返回值与 store 决定。
+  const pumpQueuedSelection = function () {
+    if (inFlightRef.current) return
+    const next = queuedRef.current
+    if (next === null) return
+    queuedRef.current = null
+    sendSelection(next.selection, next.seq)
+  }
+
+  const finishSelection = function (seq, result, error) {
+    inFlightRef.current = false
+    if (seq === requestSeqRef.current) {
+      // 最新一次请求已落定：清掉预览，让显示回到官方 current（成功）或旧值（失败）。
+      setRequestedPreview(null)
+      if (error) {
+        showToast('模型操作失败：' + (error && error.message ? error.message : String(error)))
+      } else if (result && result.ok === false) {
+        showToast(formatActionError(result))
+      }
+    }
+    // 被更新意图取代的请求：不报过期的 Toast，直接继续发最新值。
+    pumpQueuedSelection()
+  }
+
+  const sendSelection = function (selection, seq) {
+    inFlightRef.current = true
+    lastActionRef.current = 'select'
+    let pending
     try {
-      promise = props.select(selection)
+      pending = props.select(selection)
     } catch (error) {
-      report(error && error.message ? error.message : String(error))
-      return Promise.resolve(false)
+      finishSelection(seq, null, error)
+      return
     }
-    if (promise && typeof promise.then === 'function') {
-      return new Promise(function (resolve) {
-        let settled = false
-        let timer = null
-        const finish = function (ok, message) {
-          if (settled) return
-          settled = true
-          if (timer) clearTimeout(timer)
-          if (!ok && message) report(message)
-          resolve(ok)
-        }
-        timer = setTimeout(function () {
-          finish(false, '切换超时，请重试')
-        }, COMMIT_TIMEOUT_MS)
-        promise.then(
-          function (result) {
-            if (result && result.ok === false) {
-              finish(
-                false,
-                result.error && result.error.message
-                  ? result.error.message
-                  : '切换失败'
-              )
-              return
-            }
-            finish(true)
-          },
-          function (error) {
-            finish(false, error && error.message ? error.message : String(error))
-          }
-        )
-      })
+    if (!pending || typeof pending.then !== 'function') {
+      finishSelection(seq, null, null)
+      return
     }
-    return Promise.resolve(true)
+    Promise.resolve(pending).then(
+      function (result) {
+        finishSelection(seq, result, null)
+      },
+      function (error) {
+        finishSelection(seq, null, error)
+      }
+    )
   }
 
-  // 连点去重：同一档位在途时直接复用同一个 promise；不同档位在途时只记
-  // 最后一次，等前一次落定后再补发一次，避免多次 select 互相覆盖、
-  // 最终落定的档位和用户最后点的不一致。
-  const commitQueueRef = React.useRef({ key: null, promise: null, queued: null })
-
-  const commitKeyOf = function (selection) {
-    // Default 的 selection 不带 reasoningEffort（见 onCommit），直接 join 会得到
-    // 结尾一个空段；显式标成字符串，免得和任何"档位名恰好为空"的情况撞键。
-    const effort =
-      selection && selection.reasoningEffort ? selection.reasoningEffort : '__default__'
-    return [selection && selection.provider, selection && selection.model, effort].join('\u0000')
+  const requestSelection = function (selection) {
+    const seq = requestSeqRef.current + 1
+    requestSeqRef.current = seq
+    setRequestedPreview(selection)
+    if (inFlightRef.current) {
+      queuedRef.current = { selection: selection, seq: seq }
+      return
+    }
+    queuedRef.current = null
+    sendSelection(selection, seq)
   }
 
-  const commitSerial = function (selection, options) {
-    const slot = commitQueueRef.current
-    const key = commitKeyOf(selection)
-    if (slot.promise) {
-      if (slot.key === key) return slot.promise
-      slot.queued = { selection: selection, options: options }
-      return slot.promise
+  // 与官方 choose() 同款：选模型只发 { provider, model }，不替 Host 指定
+  // defaultEffort。点击即收起并立刻显示目标模型预览；失败时官方 current 不变，
+  // 显示自动回退并 Toast（不再等 1.7s 往返结束才关弹层）。
+  const selectModel = function (targetGroup, picked) {
+    if (!targetGroup || !picked || props.locked) return
+    setOpen(false)
+    focusTrigger('model')
+    if (
+      current &&
+      current.provider === targetGroup.id &&
+      current.model === picked.id
+    ) {
+      return
     }
-    const start = function (nextSelection, nextOptions) {
-      const nextKey = commitKeyOf(nextSelection)
-      const raw = commit(nextSelection, nextOptions)
-      // 存"包装后"的 promise：同档位连点时复用的必须是同一个对象，
-      // 调用方 await 到的时序也和队列排空保持一致。
-      const wrapped = raw.then(function (ok) {
-        const queued = commitQueueRef.current.queued
-        commitQueueRef.current = { key: null, promise: null, queued: null }
-        if (!queued) return ok
-        return start(queued.selection, queued.options).then(function () {
-          return ok
-        })
-      })
-      commitQueueRef.current = { key: nextKey, promise: wrapped, queued: null }
-      return wrapped
-    }
-    return start(selection, options)
+    requestSelection({ provider: targetGroup.id, model: picked.id })
   }
 
-  // 模型列表里渲染官方 `conversation.input.model.label` 子插槽（官方的 1017 之类的
-  // 角标插件就是挂在它上面的）。本 entry 没有声明 children，渲染器不会注入
-  // renderSlot，所以这里改用 inject 提供的 renderModelLabelSlot；渲染失败时回落模型名。
-  const renderModelLabel = function (group, model, placement, selected) {
-    if (typeof props.renderModelLabelSlot !== 'function' || !group) return undefined
+  // 与官方 chooseEffort() 同款：具体档位才带 reasoningEffort；Default 与
+  // 不在官方列表里的档位省略该字段；选当前档位不重复提交。
+  const selectEffort = function (id) {
+    if (!current || props.locked) return
+    const knownEffort = levels.some(function (level) {
+      return level && level.id === id
+    })
+    const wantsDefault = id === CORE.DEFAULT_LEVEL_ID || !knownEffort
+    const nextEffort = wantsDefault ? undefined : id
+    // 选当前档位不重复提交，也不关闭弹层。
+    if (nextEffort === effectiveEffort) return
+    const selection = wantsDefault
+      ? { provider: current.provider, model: current.model }
+      : { provider: current.provider, model: current.model, reasoningEffort: nextEffort }
+    // 档位切换保持弹层打开，且待定期间仍可继续拖/点（新意图合并到最新）。
+    // 预览立即跟上，最终结果仍只认官方 directory.select() 的 RemoteResult。
+    requestSelection(selection)
+  }
+
+  // 没有 label 贡献者时，按官方默认渲染：catalog badge 用 Tag 语义画出来，
+  // trigger 放名字前，menu/option 放名字后（未知 tone 回落 outline）。
+  const renderModelBadge = function (targetModel) {
+    const badge = targetModel && targetModel.badge
+    if (!badge) return null
+    let text = ''
     try {
-      return props.renderModelLabelSlot(
+      if (typeof props.resolveText === 'function') text = props.resolveText(badge.text)
+    } catch (error) {
+      text = ''
+    }
+    if (!text && typeof badge.text === 'string') text = badge.text
+    if (!text && badge.text && typeof badge.text === 'object' && typeof badge.text.en === 'string') {
+      text = badge.text.en
+    }
+    if (!text) return null
+    return React.createElement(
+      'span',
+      { className: 'teff-modelBadge', 'data-tone': badge.tone || 'outline' },
+      text
+    )
+  }
+
+  const renderDefaultModelLabel = function (targetModel, placement) {
+    if (!targetModel) return ''
+    const badge = renderModelBadge(targetModel)
+    if (!badge) return targetModel.name
+    const name = React.createElement('span', { className: 'teff-modelLabelText' }, targetModel.name)
+    if (placement === 'trigger') {
+      return React.createElement(React.Fragment, null, badge, ' ', name)
+    }
+    return React.createElement(React.Fragment, null, name, ' ', badge)
+  }
+
+  // 官方 conversation.input.model.label：有贡献者时交给本地 outlet 渲染，
+  // 否则使用上面的官方语义默认渲染（含 badge）。任何异常都只回落默认 label。
+  const renderModelLabel = function (targetGroup, targetModel, placement, selected) {
+    if (!targetGroup || !targetModel) return undefined
+    const fallback = renderDefaultModelLabel(targetModel, placement)
+    if (typeof props.renderModelLabelSlot !== 'function') return fallback
+    try {
+      const node = props.renderModelLabelSlot(
         'conversation.input.model.label',
         {
-          provider: { id: group.id, name: UI.providerLabel(group) },
-          model: model,
+          provider: { id: targetGroup.id, name: UI.providerLabel(targetGroup, seatLabels) },
+          model: targetModel,
           placement: placement,
           selected: !!selected
         },
-        { fallback: model.name, baseProps: props }
+        { fallback: fallback, baseProps: props }
       )
+      return node === undefined || node === null ? fallback : node
     } catch (error) {
-      return undefined
+      return fallback
     }
   }
 
+  const triggerModelLabel = hasCurrentChoice
+    ? renderModelLabel(group, model, 'trigger', true)
+    : undefined
+  const menuModelLabel = hasCurrentChoice
+    ? renderModelLabel(group, model, 'menu', true)
+    : undefined
+
+  // 官方 conversation.input.model.options / pane 的最小宿主：
+  // 控件语义沿用官方 ModelMenuControls（locked / dismiss / reportFailure / openPane）。
+  const dismissMenu = function () {
+    setOpen(false)
+    setDetailPane(null)
+    focusTrigger(pane === 'effort' ? 'effort' : 'model')
+  }
+  const menuControlsBase = {
+    locked: !!props.locked,
+    dismiss: dismissMenu,
+    reportFailure: showToast
+  }
+  const menuControls = Object.assign({}, menuControlsBase, {
+    openPane: function (paneRef) {
+      if (!paneRef || typeof paneRef.key !== 'string' || !paneRef.key) return
+      setDetailPane({
+        key: paneRef.key,
+        title: typeof paneRef.title === 'string' && paneRef.title ? paneRef.title : paneRef.key
+      })
+      setPane('detail')
+    }
+  })
+  const optionsNode =
+    pane === 'model' && typeof props.renderModelOptionsSlot === 'function'
+      ? props.renderModelOptionsSlot(menuControls, props)
+      : null
+  const detailContent =
+    pane === 'detail' && detailPane && typeof props.renderModelPaneSlot === 'function'
+      ? props.renderModelPaneSlot(detailPane.key, menuControlsBase, props)
+      : null
+
+  // 视觉上保留「模型按钮 + 档位按钮」两个可点区域，但两个按钮都带完整
+  // 官方 triggerAria（加载中 / 未选择 / 当前模型 / 当前模型与档位），并共享
+  // 同一个 menu id（aria-controls）。加载中与未选择时不拼出「当前 正在加载…」。
+  const triggerAria = waitingModel
+    ? seatLabels.triggerLoading
+    : !hasCurrentChoice
+      ? seatLabels.triggerFallback
+      : effortName === undefined
+        ? seatLabels.triggerAria.replace('{model}', modelName)
+        : seatLabels.triggerAriaEffort
+            .replace('{model}', modelName)
+            .replace('{effort}', effortName)
+  const triggerEffortAria =
+    seatLabels.triggerEffortAria.replace(
+      '{effort}',
+      effortName === undefined ? seatLabels.triggerNone : effortName
+    )
   const trigger = React.createElement(UI.Trigger, {
     open: open,
     openPane: pane,
     modelName: modelName,
+    modelLabel: triggerModelLabel,
     effortName: effortName,
     effortColor: effortColor,
+    modelAria: triggerAria,
+    effortAria: triggerEffortAria,
+    controlsId: open ? menuId : undefined,
+    modelButtonRef: modelTriggerRef,
+    effortButtonRef: effortTriggerRef,
     busy: busy,
     disabled: props.locked,
     onModelClick: function () {
@@ -796,10 +1048,14 @@ function ModelSeat(props) {
     }
   })
 
-  const popupCard = open
-    ? React.createElement(UI.Popup, {
+  const popupCard = open || popupPresent
+      ? React.createElement(UI.Popup, {
+        cardId: menuId,
+        closing: !open,
+        labels: seatLabels,
         tone: tone,
         modelName: modelName,
+        modelLabel: menuModelLabel,
         providerName: group ? group.name : undefined,
         modelLocked: false,
         groups: groups,
@@ -813,80 +1069,26 @@ function ModelSeat(props) {
         visual: prefs.visual,
         assetBase: '',
         assets: ASSETS,
-        busy: busy,
-        error: errorText || undefined,
+        disabled: !!props.locked,
+        error: loadError,
         status: state.status || 'ready',
         failures: state.failures || [],
-        onRetry: function () {
-          props.load()
-        },
+        onRetry: reload,
         label: renderModelLabel,
+        options: optionsNode,
+        slotRevision: slotRevisionState[0],
         pane: pane,
         onPaneChange: setPane,
         initialPane: pane,
+        detailTitle: detailPane ? detailPane.title : '',
+        detailContent: detailContent,
+        onDetailBack: function () {
+          setDetailPane(null)
+          setPane('model')
+        },
         fixedPos: fixedPos,
-        onCommit: function (id) {
-          if (!current) return
-          // 档位也和切模型一样乐观：先把档位名切过去，select 在后台跑。
-          // 否则 effortName 读的还是旧值，busy 又为真，用户看到的就是
-          // "点了 High、字还是 Low、旁边转个圈"。
-          //
-          // Default 那格要翻译成"省略 reasoningEffort"（官方 chooseEffort 同款，
-          // 见 docs/official-ui-source-notes.md:49）：官方把它当成"交回 provider 默认"，
-          // 发一个不存在的档位 id 会被 Host 拒掉。
-          // 乐观值里显式写 null 而不是省略字段，免得 sameAsOptimistic 认不出这是 Default。
-          const knownEffort = rawLevels.some(function (level) {
-            return level && level.id === id
-          })
-          const isDefault = id === CORE.DEFAULT_LEVEL_ID || !knownEffort
-          const selection = isDefault
-            ? { provider: current.provider, model: current.model }
-            : { provider: current.provider, model: current.model, reasoningEffort: id }
-          const optimisticValue = {
-            provider: current.provider,
-            model: current.model,
-            reasoningEffort: isDefault ? null : id
-          }
-          setOptimisticAt(Date.now())
-          setOptimistic(optimisticValue)
-          commitSerial(selection).then(function (ok) {
-            if (ok) return
-            // 只撤掉"还停在这次选择上"的乐观值：连点时前一次失败不能把
-            // 后一次已经生效的显示一起清掉。
-            setOptimistic(function (value) {
-              return sameAsOptimistic(value, optimisticValue) ? null : value
-            })
-          })
-        },
-        onPickModel: function (group, picked) {
-          const defaultEffort =
-            picked && picked.reasoning ? picked.reasoning.defaultEffort : undefined
-          // 点完立刻：菜单收起 + 触发按钮上换成新模型名（乐观更新），
-          // select 在后台跑；失败再退回去并弹提示。
-          setOptimisticAt(Date.now())
-          setOptimistic({
-            provider: group.id,
-            model: picked.id,
-            ...(defaultEffort === undefined ? {} : { reasoningEffort: defaultEffort })
-          })
-          setOpen(false)
-          commit(
-            {
-              provider: group.id,
-              model: picked.id,
-              ...(defaultEffort === undefined ? {} : { reasoningEffort: defaultEffort })
-            },
-            { toast: true }
-          ).then(function (ok) {
-            if (ok) return
-            setOptimistic(function (value) {
-              return value && value.provider === group.id && value.model === picked.id ? null : value
-            })
-          })
-        },
-        onClose: function () {
-          setOpen(false)
-        }
+        onCommit: selectEffort,
+        onPickModel: selectModel
       })
     : null
 
@@ -909,21 +1111,38 @@ function ModelSeat(props) {
     toast
       ? React.createElement(
           'div',
-          { className: 'tb-seatToast', role: 'status', key: 'toast' },
-          toast
+          { className: 'tb-seatToast', role: 'status', key: toast.seq },
+          toast.text
         )
       : null
   )
 }
 
-// 设置导航图标：一颗大的四角星 + 一颗小的，替代宿主统一给的齿轮。
+// 设置导航图标：一颗大的四角星 + 一颗小的，走官方 settings.section.icon 槽提供。
 // 两笔合起来在 24 框里偏右 2.2、偏上 0.3，用 transform 挪回正中。
-const NAV_GLYPH =
-  'url("data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\' viewBox=\'0 0 24 24\'%3E' +
-  '%3Cg transform=\'translate(-2.2 .3)\'%3E' +
-  '%3Cpath fill=\'%23000\' d=\'M12 2.2c.6 4.6 2.5 6.5 7.1 7.1-4.6.6-6.5 2.5-7.1 7.1-.6-4.6-2.5-6.5-7.1-7.1 4.6-.6 6.5-2.5 7.1-7.1Z\'/%3E' +
-  '%3Cpath fill=\'%23000\' d=\'M18.6 15.1c.3 2.2 1.2 3.1 3.4 3.4-2.2.3-3.1 1.2-3.4 3.4-.3-2.2-1.2-3.1-3.4-3.4 2.2-.3 3.1-1.2 3.4-3.4Z\'/%3E' +
-  '%3C/g%3E%3C/svg%3E")'
+const NAV_STAR_PATH = 'M12 2.2c.6 4.6 2.5 6.5 7.1 7.1-4.6.6-6.5 2.5-7.1 7.1-.6-4.6-2.5-6.5-7.1-7.1 4.6-.6 6.5-2.5 7.1-7.1Z'
+const NAV_SPARK_PATH = 'M18.6 15.1c.3 2.2 1.2 3.1 3.4 3.4-2.2.3-3.1 1.2-3.4 3.4-.3-2.2-1.2-3.1-3.4-3.4 2.2-.3 3.1-1.2 3.4-3.4Z'
+
+function SettingsNavIcon(props) {
+  const size = props && Number(props.size) > 0 ? Number(props.size) : 16
+  return React.createElement(
+    'svg',
+    {
+      width: size,
+      height: size,
+      viewBox: '0 0 24 24',
+      fill: 'currentColor',
+      'aria-hidden': 'true',
+      focusable: 'false'
+    },
+    React.createElement(
+      'g',
+      { transform: 'translate(-2.2 .3)' },
+      React.createElement('path', { d: NAV_STAR_PATH }),
+      React.createElement('path', { d: NAV_SPARK_PATH })
+    )
+  )
+}
 
 const PAGE_CSS = `
 .tb-page{display:flex;flex-direction:column;gap:14px;padding:2px 0 20px;color:var(--dsw-alias-label-primary);font-family:inherit}
@@ -978,77 +1197,95 @@ return {
     ctx.effect(
       function () {
         return ctx.locale.register(NS, {
-          zh: { 'section.label': '思考等级栏' },
-          en: { 'section.label': 'Thinking Bar' }
+          zh: {
+            'section.label': '思考等级栏',
+            'seat.retry': '重新加载',
+            'seat.effort': '推理等级',
+            'seat.search': '搜索模型…',
+            'seat.clearSearch': '清除搜索',
+            'seat.refreshing': '正在刷新模型列表…',
+            'seat.loadFailed': ' 加载失败：',
+            'seat.modelFallback': '模型',
+            'seat.models': '模型',
+            'seat.noModels': '暂无可用模型',
+            'seat.noMatches': '没有匹配的模型。',
+            'seat.menu': '模型与推理等级',
+            'seat.back': '返回',
+            'seat.powerOff': '关闭推理（回到 Default）',
+            'seat.powerOn': '开启推理（最低档）',
+            'seat.reset': '重置为 Default（跟随 provider 默认）',
+            'seat.resetTitle': '重置为 Default',
+            'seat.noEfforts': '该模型没有推理档位，可切换其他模型。',
+            'seat.switchPrefix': '切换到「',
+            'seat.switchSuffix': '」',
+            'seat.sliderAria': '推理强度',
+            'seat.account': 'DeepSeek 账号',
+            'trigger.loading': '正在加载模型…',
+            'trigger.fallback': '请选择模型',
+            'trigger.aria': '选择模型，当前 {model}',
+            'trigger.ariaEffort': '选择模型，当前 {model}，推理等级 {effort}',
+            'trigger.effortAria': '选择推理等级，当前 {effort}',
+            'trigger.none': '无'
+          },
+          en: {
+            'section.label': 'Thinking Bar',
+            'seat.retry': 'Retry',
+            'seat.effort': 'Reasoning effort',
+            'seat.search': 'Search models…',
+            'seat.clearSearch': 'Clear search',
+            'seat.refreshing': 'Refreshing model list…',
+            'seat.loadFailed': ' failed to load: ',
+            'seat.modelFallback': 'Model',
+            'seat.models': 'Models',
+            'seat.noModels': 'No models available.',
+            'seat.noMatches': 'No matching models.',
+            'seat.menu': 'Model and reasoning effort',
+            'seat.back': 'Back',
+            'seat.powerOff': 'Turn reasoning off (use Default)',
+            'seat.powerOn': 'Turn reasoning on (lowest level)',
+            'seat.reset': 'Reset to Default (provider default)',
+            'seat.resetTitle': 'Reset to Default',
+            'seat.noEfforts': 'This model provides no reasoning levels. Switch to another model.',
+            'seat.switchPrefix': 'Switch to “',
+            'seat.switchSuffix': '”',
+            'seat.sliderAria': 'Reasoning strength',
+            'seat.account': 'DeepSeek account',
+            'trigger.loading': 'Loading models…',
+            'trigger.fallback': 'Select model',
+            'trigger.aria': 'Select model, current {model}',
+            'trigger.ariaEffort': 'Select model, current {model}, reasoning effort {effort}',
+            'trigger.effortAria': 'Select reasoning effort, current {effort}',
+            'trigger.none': 'None'
+          }
         })
       },
       'dsh-thinking-bar: locale'
     )
     const t = ctx.locale.bind(NS)
 
-    // 设置左侧导航的图标由宿主按 section id 硬编码（未知 id 一律给齿轮）。
-    // 宿主没有开放自定义图标的入口，所以这里只做一件很轻的事：
-    // 在本分区那个 nav 按钮上打一个标记，再用 CSS 换掉图标。
-    // 观察范围限制在 document.body 的直接子节点变化（设置面板是 portal 到 body 的），
-    // 不动聊天区的子树，避免和流式渲染抢活。
+    // 设置导航图标走官方 settings.section.icon 槽：按 settings.section 的同一个 id
+    // 注册，宿主会替换掉默认齿轮，不再用 DOM 打标记 + 伪元素（旧做法只匹配直接
+    // svg 子节点，宿主把图标包在 span 后就会留下齿轮、再叠一个星形，出现双图标）。
     ctx.effect(
       function () {
-        if (typeof document === 'undefined') return
-        const style = document.createElement('style')
-        style.id = 'teff-nav-icon'
-        style.textContent =
-          '[data-teff-nav]>svg{display:none}' +
-          '[data-teff-nav]::before{content:\'\';flex:none;width:16px;height:16px;' +
-          'background-color:currentColor;' +
-          '-webkit-mask:' + NAV_GLYPH + ' center/16px 16px no-repeat;' +
-          'mask:' + NAV_GLYPH + ' center/16px 16px no-repeat}'
-        document.head.appendChild(style)
-
-        let queued = false
-        const paint = function () {
-          queued = false
-          try {
-            const label = String(t('section.label') || '').trim()
-            if (!label) return
-            const buttons = document.querySelectorAll('[class*="navList"] button')
-            for (let i = 0; i < buttons.length; i++) {
-              const marked = buttons[i].hasAttribute('data-teff-nav')
-              const hit = String(buttons[i].textContent || '').trim() === label
-              if (hit && !marked) buttons[i].setAttribute('data-teff-nav', '')
-              else if (!hit && marked) buttons[i].removeAttribute('data-teff-nav')
-            }
-          } catch (error) {
-            /* 宿主 DOM 变了就静默放弃，图标退回齿轮 */
-          }
-        }
-        const schedule = function () {
-          if (queued) return
-          queued = true
-          const raf =
-            typeof requestAnimationFrame === 'function'
-              ? requestAnimationFrame
-              : function (fn) {
-                  setTimeout(fn, 16)
-                }
-          raf(paint)
-        }
-        const observer = new MutationObserver(schedule)
-        observer.observe(document.body, { childList: true })
-        paint()
-        setTimeout(paint, 300)
-
-        return function () {
-          observer.disconnect()
-          try {
-            document.head.removeChild(style)
-          } catch (error) {
-            /* 已经被移除 */
-          }
-          const marked = document.querySelectorAll('[data-teff-nav]')
-          for (let i = 0; i < marked.length; i++) marked[i].removeAttribute('data-teff-nav')
+        try {
+          return ctx.slots.inject('settings.section.icon', function () {
+            return ctx.slots.register(
+              {
+                name: 'settings.section.icon',
+                id: 'dsh-thinking-bar',
+                order: 27,
+                label: 'Thinking Bar'
+              },
+              SettingsNavIcon
+            )
+          })
+        } catch (error) {
+          // 很旧的宿主没有这个槽时退回默认齿轮即可，不影响其余功能。
+          return undefined
         }
       },
-      'dsh-thinking-bar: settings nav glyph'
+      'dsh-thinking-bar: settings section icon'
     )
 
     // 设置分区只依赖 slots，注册在自己的作用域里。
@@ -1074,13 +1311,23 @@ return {
     )
 
     ctx.inject(['slots', 'modelDirectories', 'sessions'], function (scope) {
-      const models = scope.modelDirectories
-      const sessions = scope.sessions
+      let sessions = null
+      let compatBlocked = false
       let disposeSeat = null
       let degraded = false
       // 自愈的即时叫醒开关：inject 发现目录未就绪时用它把下一次重注册从
       // 「等下一个轮询周期」提前到「下一拍」。effect 里装好，卸载时清掉。
       let healKick = null
+
+      // 只探测本视图真正依赖的官方公开形状。未来 DSH 若改名或改结构，
+      // 这里标记不兼容并完全不占座位，官方选择器继续正常工作。
+      try {
+        COMPAT.assertSeatServices(scope)
+        sessions = scope.sessions
+      } catch (error) {
+        compatBlocked = true
+        COMPAT.warnOnce(error)
+      }
 
       function closeSeat() {
         if (disposeSeat !== null) {
@@ -1098,6 +1345,7 @@ return {
           closeSeat()
           return
         }
+        if (compatBlocked) return
         if (disposeSeat !== null && force !== true) return
         if (force === true) closeSeat()
         try {
@@ -1105,83 +1353,103 @@ return {
             const seat = {
               name: 'conversation.input.model',
               inject: function (sessionId) {
-                // 关键：DSH 会把抛错的条目判为「弃权」(abdicated) 并永久跳过，
-                // 而 modelDirectories.directoryFor() 对未就绪的会话是直接抛错的
-                // （session "<id>" resolved no scope / no binding）。切会话和冷启动
-                // 的瞬间恰好就是这种状态，所以这里必须吞掉异常、标记降级，
-                // 交给下面的自愈定时器在会话就绪后重新注册。
-                // 目录未就绪时必须「让位」，不能吞掉：
-                //  - 吞掉 → 本条目仍然是在册的 winner，组件走到 `!available` 早退
-                //    渲染 null，而内置选择器（priority 0）被我们挡在后面，结果整块
-                //    芯片空白；
-                //  - 而且 DSH 把 inject 结果按 (entry × session binding) 缓存
-                //    （sessionInjectCache），这个 available:false 会被该会话永久
-                //    记住，之后目录就绪也不会重跑 inject；
-                //  - 抛出去 → 宿主把本条目判为弃权(abdicated)，内置选择器立刻兜底
-                //    顶上；同时置 degraded，让自愈定时器重新注册（新 entry 身份 =
-                //    新的缓存槽），把我们的皮肤换回来。
+                // 官方目录未就绪时抛出让位，由自愈定时器重新注册。
+                // 若官方公开契约（ModelDirectory/store/快照核心字段）已变形，
+                // 则标记为永久不兼容并停止自愈——让官方选择器一直显示，
+                // 绝不占着槽位渲染空白，也不定时重试制造崩溃循环。
                 let directory
                 try {
-                  directory = models.directoryFor(sessionId)
+                  directory = COMPAT.resolveDirectory(scope, sessionId)
                 } catch (error) {
-                  degraded = true
-                  if (healKick) healKick()
+                  if (COMPAT.isCompatError(error)) {
+                    compatBlocked = true
+                    COMPAT.warnOnce(error)
+                  } else {
+                    degraded = true
+                    if (healKick) healKick()
+                  }
                   throw error
                 }
-                const store = directory && directory.store
-                if (!store) {
-                  degraded = true
-                  if (healKick) healKick()
-                  throw new Error('dsh-thinking-bar: model directory store is not ready')
-                }
-                let available = false
-                try {
-                  available = sessions.subagentAddress(sessionId) === undefined
-                } catch (error) {
-                  available = false
-                }
-                // 本 entry 没有声明 children，渲染器不会注入 renderSlot；但官方
-                // `conversation.input.model.label` 子插槽仍然存在（声明方是官方选择器）。
-                // 这里给模型菜单一个只读的本地 outlet，按单槽 winner 渲染官方/第三方角标。
-                function renderModelLabelSlot(key, owner, opts) {
-                  const fallback = opts && opts.fallback
-                  if (key !== 'conversation.input.model.label') return fallback
-                  let entry
+                const store = directory.store
+                // 官方 modelSelectable 同款：普通会话与本地可继续子代理都可选择。
+                const address = sessions.subagentAddress(sessionId)
+                const available = address === undefined || address.mode === 'continuable'
+                // 官方没有“从别的 entry 渲染官方子槽”的公开 outlet，本 entry 又因
+                // 官方已声明子槽而不能再次声明 children（会抛 already declared）。
+                // 这里做最小本地 outlet：只读官方 entriesOfSlot 的 winner + 注册元数据，
+                // 合成 official owner props / locale t / 标准 props。遇到无法承载的
+                // 贡献（inject 返回 hooks、store 座位）时抛错，让宿主把本座位弃权，
+                // 官方 ModelSelect 会接管并可完整渲染所有官方扩展。
+                const contributionInjectCache = new WeakMap()
+
+                function entriesFor(key) {
                   try {
-                    entry = scope.slots.entriesOfSlot(key)[0]
+                    return scope.slots.entriesOfSlot(key) || []
                   } catch (error) {
-                    return fallback
+                    return []
                   }
-                  if (!entry || !entry.component || entry.store !== undefined) return fallback
-                  let injected = {}
-                  if (typeof entry.inject === 'function') {
+                }
+
+                function prepareEntry(entry) {
+                  if (!entry || !entry.component) return { skip: true }
+                  if (entry.store !== undefined) return { unsupported: true }
+                  if (typeof entry.inject !== 'function') return { injected: {} }
+                  let injected = contributionInjectCache.get(entry)
+                  if (injected === undefined) {
                     try {
                       injected = entry.inject(sessionId) || {}
                     } catch (error) {
-                      return fallback
+                      injected = null
                     }
+                    contributionInjectCache.set(entry, injected)
                   }
-                  if (injected.hooks || injected.keyedHooks) return fallback
-                  let labelT
-                  if (entry.locale && ctx.locale && typeof ctx.locale.bind === 'function') {
-                    try {
-                      labelT = ctx.locale.bind(entry.locale)
-                    } catch (error) {
-                      labelT = undefined
-                    }
-                  }
-                  const base = Object.assign({}, opts && opts.baseProps)
+                  if (injected === null) return { skip: true }
+                  if (injected.hooks || injected.keyedHooks) return { unsupported: true }
+                  return { injected: injected }
+                }
+
+                function propsForEntry(entry, injected, owner, baseProps) {
+                  const base = Object.assign({}, baseProps)
                   delete base.renderModelLabelSlot
+                  delete base.renderModelOptionsSlot
+                  delete base.renderModelPaneSlot
                   delete base.renderFactorySlot
                   delete base.renderSlot
                   delete base.renderSlotChain
-                  const labelProps = Object.assign({}, base, injected, owner || {}, {
+                  const out = Object.assign({}, base, injected, owner || {}, {
                     sessionId: sessionId
                   })
-                  if (labelT) labelProps.t = labelT
+                  if (entry.locale && ctx.locale && typeof ctx.locale.bind === 'function') {
+                    try {
+                      out.t = ctx.locale.bind(entry.locale)
+                    } catch (error) {
+                      /* entry falls to its error boundary */
+                    }
+                  }
+                  return out
+                }
+
+                function unsupportedContribution(key) {
+                  // 在渲染期抛出，交给宿主 SlotErrorBoundary 把本 seat 弃权；
+                  // 官方 priority 0 选择器随即接管，官方贡献照常可点。
+                  throw new Error(
+                    'dsh-thinking-bar: official contribution in ' + key +
+                      ' uses inject hooks and cannot be hosted by the skin'
+                  )
+                }
+
+                function renderModelLabelSlot(key, owner, opts) {
+                  const fallback = opts && opts.fallback
+                  if (key !== 'conversation.input.model.label') return fallback
+                  const entries = entriesFor(key)
+                  const entry = entries[0]
+                  if (!entry) return fallback
+                  const prepared = prepareEntry(entry)
+                  if (prepared.skip || prepared.unsupported) return fallback
                   try {
+                    const labelProps = propsForEntry(entry, prepared.injected || {}, owner, opts && opts.baseProps)
                     return React.createElement(
-                      ModelLabelBoundary,
+                      SlotContributionBoundary,
                       { fallback: fallback },
                       React.createElement(entry.component, labelProps)
                     )
@@ -1189,25 +1457,113 @@ return {
                     return fallback
                   }
                 }
-                // 官方选择器读的是目录里的 catalog.reasoningFor(selection)，
-                // 快照里的 model.reasoning 并不是每个模型都有；直接复用官方那套，
-                // 才能和"官方有这个模型的思考等级"保持一致。
+
+                function renderModelOptionsSlot(owner, baseProps) {
+                  const entries = entriesFor('conversation.input.model.options')
+                  if (!entries.length) return null
+                  const sorted = entries.slice().sort(function (a, b) {
+                    return ((a.options && a.options.order) || 0) - ((b.options && b.options.order) || 0)
+                  })
+                  const out = []
+                  for (let index = 0; index < sorted.length; index++) {
+                    const entry = sorted[index]
+                    const prepared = prepareEntry(entry)
+                    if (prepared.skip) continue
+                    if (prepared.unsupported) unsupportedContribution('conversation.input.model.options')
+                    const propsFor = propsForEntry(entry, prepared.injected || {}, owner, baseProps)
+                    const id = (entry.options && (entry.options.id || entry.options.key)) || 'item-' + index
+                    out.push(
+                      React.createElement(
+                        SlotContributionBoundary,
+                        { key: String(id), fallback: null },
+                        React.createElement(entry.component, propsFor)
+                      )
+                    )
+                  }
+                  return out.length ? out : null
+                }
+
+                function renderModelPaneSlot(paneKey, owner, baseProps) {
+                  if (!paneKey) return null
+                  const entries = entriesFor('conversation.input.model.pane')
+                  let entry = null
+                  for (let index = 0; index < entries.length; index++) {
+                    if (entries[index].options && entries[index].options.key === paneKey) {
+                      entry = entries[index]
+                      break
+                    }
+                  }
+                  if (!entry) return null
+                  const prepared = prepareEntry(entry)
+                  if (prepared.skip) return null
+                  if (prepared.unsupported) unsupportedContribution('conversation.input.model.pane')
+                  const propsFor = propsForEntry(entry, prepared.injected || {}, owner, baseProps)
+                  return React.createElement(
+                    SlotContributionBoundary,
+                    { fallback: null },
+                    React.createElement(entry.component, propsFor)
+                  )
+                }
+
+                function resolveText(text) {
+                  try {
+                    if (ctx.locale && typeof ctx.locale.resolveText === 'function') {
+                      const resolved = ctx.locale.resolveText(text)
+                      if (typeof resolved === 'string') return resolved
+                    }
+                  } catch (error) {
+                    /* fall through to structural resolution */
+                  }
+                  if (typeof text === 'string') return text
+                  if (text && typeof text === 'object') {
+                    let lang = ''
+                    try {
+                      lang = String(
+                        (document.documentElement && document.documentElement.lang) || ''
+                      ).toLowerCase().split('-')[0]
+                    } catch (error) {
+                      lang = ''
+                    }
+                    if (lang && typeof text[lang] === 'string') return text[lang]
+                    if (typeof text.en === 'string') return text.en
+                    const keys = Object.keys(text)
+                    for (let index = 0; index < keys.length; index++) {
+                      if (typeof text[keys[index]] === 'string') return text[keys[index]]
+                    }
+                  }
+                  return ''
+                }
+
+                function subscribeSlots(listener) {
+                  const keys = [
+                    'conversation.input.model.label',
+                    'conversation.input.model.options',
+                    'conversation.input.model.pane'
+                  ]
+                  const stops = []
+                  for (let index = 0; index < keys.length; index++) {
+                    try {
+                      if (scope.slots && typeof scope.slots.subscribe === 'function') {
+                        const stop = scope.slots.subscribe(keys[index], listener)
+                        if (typeof stop === 'function') stops.push(stop)
+                      }
+                    } catch (error) {
+                      /* slot not declared yet: no updates to observe */
+                    }
+                  }
+                  return function () {
+                    for (let index = 0; index < stops.length; index++) {
+                      try {
+                        stops[index]()
+                      } catch (error) {
+                        /* already disposed */
+                      }
+                    }
+                  }
+                }
                 return {
                   available: available,
                   directory: store,
-                  // 关键：catalog 必须每次现取。注册座位的那一刻目录往往还没建好，
-                  // 之前把 catalog 捕获成闭包常量，拿到的永远是 null，于是所有模型
-                  // 都退回到快照里的 model.reasoning —— 插件新增的模型没有这个字段，
-                  // 表现就是"我们这边没有思考等级，切回官方就有了"。
-                  reasoning: function (selection) {
-                    try {
-                      const live = directory.catalog
-                      if (!live || typeof live.reasoningFor !== 'function') return undefined
-                      return live.reasoningFor(selection)
-                    } catch (error) {
-                      return undefined
-                    }
-                  },
                   load: function () {
                     if (!available) return
                     try {
@@ -1221,13 +1577,14 @@ return {
                   },
                   select: function (selection) {
                     if (!available) return Promise.resolve(undefined)
-                    try {
-                      return Promise.resolve(directory.select(selection))
-                    } catch (error) {
-                      return Promise.reject(error)
-                    }
+                    return directory.select(selection)
                   },
-                  renderModelLabelSlot: renderModelLabelSlot
+                  renderModelLabelSlot: renderModelLabelSlot,
+                  renderModelOptionsSlot: renderModelOptionsSlot,
+                  renderModelPaneSlot: renderModelPaneSlot,
+                  resolveText: resolveText,
+                  subscribeSlots: subscribeSlots,
+                  translate: t
                 }
               }
             }
@@ -1284,6 +1641,7 @@ return {
           function healTick() {
             healTimer = null
             if (healStopped) return
+            if (compatBlocked) return
             if (!degraded) {
               // 正常运行：配额回满，慢慢巡一拍即可。
               healFastLeft = HEAL_FAST_LIMIT
@@ -1303,7 +1661,7 @@ return {
           }
 
           healKick = function () {
-            if (healStopped) return
+            if (healStopped || compatBlocked) return
             if (healFastLeft <= 0) {
               // 配额用完：只按慢节奏重试，不再抢拍。
               healSchedule(HEAL_SLOW_MS)

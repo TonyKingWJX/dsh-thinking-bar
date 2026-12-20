@@ -59,6 +59,7 @@ index.js                  Host 半侧入口，只有一个空的 apply()
 cordis.patch.yml          3 行 insert，把插件挂进 bundle
 package.json              type: module；exports / files / dsh 字段见 §1.4
 lib/ui.js                 UI 核心（UMD，导出 globalThis.THINKING_UI_CORE）
+lib/compat.js             官方契约探测与安全降级（UMD，导出 globalThis.THINKING_COMPAT）
 plugin-client-body.js     浏览器半侧：槽位注册 + 设置分区 + 主渲染
 client.js                 构建产物（不要手改）
 locale/{zh,en}.json       插件元信息（title / description）
@@ -72,6 +73,7 @@ test/smoke-slider-visual.mjs  滑杆视觉回归（19 条）
 test/smoke-effort-levels.mjs  档位来源与顺序（6 条）
 test/smoke-level-mapping.mjs  档位→索引映射（9 条）
 test/smoke-seat-compat.mjs    与官方槽位的兼容/让位/自愈（6 条）
+test/smoke-compat.mjs         官方契约探测与未来版本安全降级
 preview/                  离线预览（见 §8）
 ```
 
@@ -79,7 +81,7 @@ preview/                  离线预览（见 §8）
 
 `tools/build-plugin.mjs` 只做三件事，没有打包器、没有转译：
 
-1. 读 `lib/ui.js`（核心）+ `plugin-client-body.js`（body）；
+1. 读 `lib/ui.js`（核心）+ `lib/compat.js`（官方契约探测）+ `plugin-client-body.js`（body）；
 2. 把 `preview/assets/*.webp` 共 22 张转成 data URI，注入 `ASSETS` 常量；
 3. 拼成 `window.__ModuleLoader__.load({ id: 'dsh-thinking-bar', factory(require) { ... } })` 写入 `client.js`。
 
@@ -104,7 +106,7 @@ Copy-Item client.js, package.json `
 | 字段 | 值 | 说明 |
 |---|---|---|
 | `type` | `module` | 注意：`lib/ui.js` 是 UMD，`require()` 它拿不到 `module.exports`，要取 `globalThis.THINKING_UI_CORE` |
-| `engines.dsh` | `>=0.2.1-rc.2` | 依赖该版本的 provider 推理等级配置 |
+| `engines.dsh` | `>=0.3.0-rc.4` | 基线实测版本；范围向前开放，后续版本由运行时契约探测安全兜底 |
 | `exports["."]` | `./index.js` | Host 入口 |
 | `exports["./client"]` | `./client.js` | 浏览器入口 |
 | `dsh.bundle.patch` | `./cordis.patch.yml` | |
@@ -138,19 +140,28 @@ return {
 
 - 这是 **single 槽**，官方选择器以 `priority: 0` 占位。
 - DSH 规则「priority 越小越先渲染」（asar 提示原文：`register at a different priority to shadow it (lowest renders)`）→ 插件用 **`priority: -1`** 才能盖过官方。
-- **子插槽不要重复声明**：官方那条仍在册，已经声明过 `conversation.input.model.label`，插件再声明会抛 `already declared`；组件里直接 `renderSlot` 即可。
+- **子插槽不要重复声明**：官方那条仍在册，已经声明过 `conversation.input.model.label/options/pane`，插件再声明会抛 `already declared`；另注册的座位拿不到官方 entry 的 `renderSlot`，当前通过本地 outlet 读取 label winner（扩展槽的完整策略见适配步骤 4）。
+- **唯一数据源是官方 `ModelDirectory` 快照**：模型列表、`model.reasoning`、`defaultEffort`、`retainedEffort`、`status/error/failures` 都从 `directory.store`（经 `useSyncExternalStore` 与 `COMPAT.readSnapshot`）渲染期现取；不再访问私有的 `directory.catalog`，也不缓存上一帧档位。Default 项与官方一致：仅当模型公布 `reasoning` 且没有 `defaultEffort` 时提供（`efforts` 为空也仍提供）。
 
-**face（inject 函数）必须容错**，因为 DSH 会把抛错的条目判为**弃权（abdicated）并永久跳过**：
+**face（inject 函数）必须区分「瞬态未就绪」与「契约不兼容」**：DSH 会把抛错的条目判为**弃权（abdicated）并让下一位（官方）接管**，所以任何不确定性都必须抛错让位，不能返回 `available:false` 占着槽位渲染空白。
 
 | 情况 | 处理 |
 |---|---|
-| `modelDirectories.directoryFor(sessionId)` 抛错（切会话/冷启动瞬间常见） | 吞掉异常，`return { available: false }`，置 `degraded = true` |
-| `directory.store` 不存在 | 同上 |
-| `sessions.subagentAddress(sessionId) !== undefined`（子代理会话） | `available: false` |
+| 官方服务/目录公开契约缺失（`lib/compat.js` 探测失败） | `compatBlocked = true`、告警一次、不读 `directoryFor`、不注册；渲染期则抛给宿主边界让位 |
+| `modelDirectories.directoryFor(sessionId)` 暂时抛错（切会话/冷启动瞬间常见） | 视为瞬态：`degraded = true`、`healKick()`，抛出错误让位，待自愈重注册 |
+| 子代理会话 | 普通会话可用；可继续子代理的可用性与可选模型规则在适配步骤中与官方 `modelSelectable` 对齐 |
 
-**`reasoning` 必须每次现取**：`directory.catalog.reasoningFor(selection)`。注册座位那一刻目录往往还没建好，若把 catalog 捕获成闭包常量，拿到的永远是 null，所有模型都退回快照里的 `model.reasoning`——而插件新增的模型没有这个字段，表现就是"我们这边没有思考等级，切回官方就有了"。
+**推理档位**：`currentChoice` 由官方 `groups` 与 `current` 解析得到；`reasoning = model.reasoning`。`reasoning === undefined` 是官方明确表示没有为该模型公布推理元数据，此时只展示 `state.retainedEffort`；不再用 `props.reasoning`/`reasoningFor`，也不再跨帧桥接。
 
-**自愈**：`degraded` 为真时每 700ms 重注册一次。否则被弃权的条目会一直显示内置选择器（看起来就像"变回官方默认"）。
+**官方扩展槽（Step 4）**：
+
+- `conversation.input.model.label`：有贡献者时由本地 outlet 渲染（`placement: trigger/menu/option` 三处都传）；没有贡献者时按官方默认渲染 `model.badge`（`teff-modelBadge`，tone 对齐官方 Tag 八种里的模型四种 + outline），trigger 在名字前，menu/option 在名字后，文案经 `ctx.locale.resolveText` 解析。
+- `conversation.input.model.options`：在模型页（`pane === 'model'`）通过 `props.options` 渲染，按官方 `order` 排序，逐项用独立 `SlotContributionBoundary` 隔离。owner 传入官方 `ModelMenuControls` 语义：`locked`、`dismiss`、`reportFailure`、`openPane`。
+- `conversation.input.model.pane`：`openPane({key,title})` 后把 `pane` 设为 `'detail'`，按 keyed slot 的 `key` 取 winner 渲染；详情页有返回按钮，Escape 先回模型页再关闭菜单。
+- 官方没有公开的「跨 entry 渲染子槽」outlet，本插件用最小本地 outlet 读取 `scope.slots.entriesOfSlot` 的 winner 与注册元数据（`entry.inject` / `locale` / `options`）。**只支持返回普通数据的 inject**：遇到 `inject.hooks/keyedHooks` 或 `entry.store !== undefined` 的贡献时在渲染期抛错，宿主 `SlotErrorBoundary` 把座位弃权 → 官方 `ModelSelect` 接管，所有官方贡献仍可完整使用。
+- 订阅 `scope.slots.subscribe(label/options/pane)` 触发重算；`slotRevision` 进入模型页 label 缓存 key，贡献增删后不会读到旧元素。
+
+**自愈**：瞬态降级后立即补一拍（`healKick → 0ms`），连续失败最多快速重试 8 次（120ms），之后退回 700ms 慢巡；`compatBlocked` 时停止自愈并保持官方选择器，绝不形成崩溃循环。
 
 **座位随模式开关**：`subscribePrefs` 里 `syncSeat()`，`prefs.mode !== 'codex'` 就 `closeSeat()` 让官方 chip 回来。
 
@@ -391,20 +402,30 @@ CSS 侧：`.teff-stars` 是 `overflow:hidden` 的容器；`.teff-star` 是 `heig
 | 操作 | 行为 |
 |---|---|
 | 指针拖拽 | `window` 上挂 `pointermove/up/cancel`；`pointermove` 用 `requestAnimationFrame` 节流（`pendingX`） |
-| 松手 | `applyDraft → commit → animateTo(snapOf(i))`，**不关闭弹层** |
+| 松手 | `applyDraft → commit → onCommit(id) → requestSelection → 官方 directory.select()`；即时预览；等待期间仍可继续操作并合并最新意图；成功后弹层保持打开，失败自动回退并 Toast |
 | 取消（pointercancel） | 回滚到 `snapOf(draftRef.current)`，并 `onLevelChange(props.current)` |
 | 方向键 | ←/↑ −1，→/↓ +1，`Home` 0，`End` n−1；动画 220ms `easeOutCubic` 手写 rAF |
 | Enter / Space | 直接 `commit(idx)` |
 | 拖拽中外部 `current` 变化 | 不介入（`dragging` 守卫） |
 
-**乐观更新**：`commit` 立刻改本地显示，不等写入回执；写入期间不冻结交互。
+**提交语义（即时预览 + 最新意图合并）**：不做本地业务状态副本、超时或自建成功/失败状态，最终仍只认官方 `ModelDirectory`。显示层用 `requestedPreview`（尚未轮到发送的最新意图）与官方 `state.pending` 即时预览，确认后由 `state.current` 接管；失败时清空预览、回退到官方 `current` 并用 Toast 提示（`session/writer-held` 用官方专用提示，其余按 `模型操作失败：{code}: {message}`）。官方 `selectModel` 单次往返较慢（实测约 1.7s），且 Host 对同一会话的请求串行处理，所以等待期间控件保持可操作：UI 只保留一个在途请求，新操作只更新最新意图，前一个请求落定后（无论成功失败）再把最新值提交给官方 `directory.select()`，中间值合并掉，过期请求的失败不弹 Toast。待定状态 `busy = state.pending !== null` 只用于 `aria-busy`，不显示转圈也不禁用控件（composer `locked` 除外）。选模型只提交 `{ provider, model }`（不替 Host 填 `defaultEffort`），点击即收起并即时预览；选具体档位才带 `reasoningEffort`，Default / 不在官方列表的档位省略该字段，选当前档位不重复提交也不收起，档位切换成功后弹层保持打开。`OFF_HIDDEN_PROVIDERS = deepseek-account / deepseek-official` 的 off 隐藏规则、以及普通会话 + 可继续子代理的可用性与官方一致。
 
-### 6.2 换名动画
+**键盘、焦点与 ARIA**：模型页打开时由 `ModelPane` 自动聚焦——搜索可见时聚焦搜索框，否则聚焦已选模型（没有选中项时第一行）；档位页聚焦滑条；详情页聚焦返回按钮。搜索框里 `↑/↓` 只移高亮、`Enter/Tab` 选中当前高亮；焦点在模型行时 `Tab` 选中该行、`Enter/Space` 走原生 click。`Esc` / `Shift+Tab` 由 `ModelSeat` 的 document 监听统一处理：详情页先退回模型页，其余情况关闭浮层并用 `focusTrigger()` 把焦点还给打开它的触发器；外部点击只关闭不抢焦点；选模型关闭后也归还焦点。触发器两块可点区域都带完整 `aria-label`（加载中 / 未选择 / 当前模型 / 当前模型+推理等级），并共享 `aria-controls` 指向 `#teff-model-menu`，`aria-expanded` 只在对应 pane 打开时为 true，`aria-busy` 只反映官方 pending；菜单有 `role="menu"`、选项 `role="menuitemradio"` + `aria-checked`，搜索框是 `combobox` + `aria-controls` + `aria-activedescendant`，滑条是 `role="slider"` + `aria-valuenow/valuetext`。
+
+**搜索与本地化**：`rankModels` 复刻官方 `TextSearchIndex` 的层级——`name`/`id` 做 fuzzy（前缀 4 > 连续子串 3 > 词首起的子序列 2+），`description` 只做连续子串（1）；空白分隔的多个词必须全部命中，总分相同按目录顺序。只要总数 `> 4` 才显示搜索。模型菜单元件（菜单项、搜索、空态、重试、按钮 aria、触发器 aria）的文案由 `ModelSeat` 通过插件 locale `thinking-bar` 的 `seat.*` / `trigger.*`（zh/en）读入并作为 `labels` / `modelAria` 传给 `UI.Popup` 与 `UI.Trigger`；`lib/ui.js` 仍保留中文 fallback 只给预览页使用。
+
+### 6.2 弹层开合、页切换与换名动画
+
+**弹层开合**：`.teff-card` 入场 `teff-card-in .22s cubic-bezier(.16,1,.3,1)`（`opacity` 0→1、`translate3d(0,6px,0)`→0、`scale(.975→1)`）；关闭时 `ModelSeat` 的 `popupPresent` 把 DOM 保留 160ms，`data-closing="true"` 播 `teff-card-out .15s cubic-bezier(.4,0,.8,1)`（`opacity→0`、`translate3d(0,4px,0)`、`scale(.98)`），期间 `pointer-events:none`、`aria-hidden="true"`；`prefers-reduced-motion` 直接 0ms 不等待。`open` 仍是唯一交互状态，重新打开会取消退场计时。触发器 `data-open` 驱动 chevron 旋转 180°，`.18s`。全部只动 `transform` / `opacity`，不触发布局。
+
+**页切换**：Popup 内容外包 `.teff-paneStage`，以 pane（或 detail 标题）作 key；切到新页只播一次 `teff-pane-in .2s`（`opacity` 0→1、`translate3d(0,3px,0)`→0）。外层 `.teff-card` 不重播入场动画；搜索、选择、状态刷新导致的普通重渲染不改变 key，不会重播。
+
+**换名**（同样只用 `opacity` / `transform`，不再用 `filter: blur`——filter 每帧重绘大字是掉帧来源）：
 
 | 位置 | 形态 | 触发 |
 |---|---|---|
-| 弹层大字档位名 | **双层交叉**：旧层 `blur(0→6px)` + `opacity(1→0)` + `translateY(0→-3px)`，新层反向，240ms | `teff-levelSwap` grid 叠层，防宽度抖动 |
-| 底部档位名 / 模型名 / 弹层模型名 | **单层重挂载**：`blur(4px→0)` + `opacity(0→1)` + `translateY(2px→0)`，200ms | `data-fx="true"` 触发 `teff-effort-in` |
+| 弹层大字档位名 | **双层交叉**：旧层 `opacity(1→0)` + `translateY(0→-3px)` + `scale(1→.985)`，新层反向，240ms | `teff-levelSwap` grid 叠层，防宽度抖动 |
+| 底部档位名 / 模型名 / 弹层模型名 | **单层重挂载**：`opacity(0→1)` + `translateY(2px→0)`，200ms | `data-fx="true"` 触发 `teff-effort-in` |
 
 **实现模式（可复用）**：
 
@@ -450,27 +471,34 @@ DSH 全局注入了：
 
 `--teff-track` / `--teff-thumb` / `--teff-thumb-ring` / `--teff-tick` / `--teff-tick-on` 按 `.teff-card[data-tone="light"|"dark"]` 与 `[data-visual="whale"|"liang"]` 分别定义。whale 浅色轨道 `#d8f3ff`、深色 `#0d3047`；liang 轨道 `#2b1b10`。
 
+**主题卡片重映射宿主 alias**：鲸鱼娘 / 梁圣两张照片背景卡片的底色与宿主主题无关，但 `options` / `pane` 里的官方扩展（如 Agent Teams 开关）用的是 `--dsw-alias-*`。所以这两套卡片内部同时覆盖 `--dsw-alias-label-primary/secondary/tertiary → --teff-text/-2/-3`、`--dsw-alias-bg-module-platform` 与 `--dsw-alias-interactive-bg-hover → --teff-hover`、`--dsw-alias-state-business-primary → --teff-power`；梁圣固定深色底再补 success/warn/error 的浅色版本。否则浅色宿主下在梁圣卡片里会出现深色字压在深棕背景上、几乎不可读。主题卡片上的模型名、分组标题、角标、error/alert、搜索框都因此走同一套 token。
+
+**搜索框与提供商标题**：模型搜索框的框体在 `.teff-searchRow`（`inset 0 0 0 0.5px color-mix(in srgb, var(--teff-text) 18%, transparent)` 描边 + `var(--teff-hover)` 底 + 轻内高光），`:focus-within` 只把同一条 0.5px 描边加深到 38%，不叠外圈 ring、不用主题强调色/紫色高光；`.teff-searchInput` 本体保持透明，清除按钮仍浮在右侧。鲸鱼娘 / 梁圣的 `.teff-groupLabel` 改为 `position:static`、`background:transparent!important` 且关闭 `backdrop-filter`——不吸顶、无背景、无胶囊、无 blur，只保留同色系强调色与 `text-shadow:0 0 3px var(--teff-surface)` 的柔和阴影，避免吸顶透明层或局部胶囊在滚动时压住/透出相邻行；其余四套仍用 `.teff-label-bg` 实色吸顶带。设置导航图标通过官方 `settings.section.icon` 槽注册（`id` 与 `settings.section` 相同：`dsh-thinking-bar`），不再有 DOM 打标记、伪元素或 MutationObserver。
+
 ### 7.4 降级
 
-`@media (prefers-reduced-motion: reduce)` 里关掉：卡片入场、thumb/chevron 过渡、立绘光晕、轨道扫光、能量层、星尘（`display:none`）、星云漂移、换名动画（`animation:none` + `--out` 直接 `opacity:0`）。
+`@media (prefers-reduced-motion: reduce)` 里关掉：卡片入场、thumb/chevron 过渡、`iconBtn` / `reset` / `levelName` / `tick` / `label` / 触发器与新增的 `detailBack` / `alertRetry` / `searchClear` 过渡、立绘光晕、轨道扫光、能量层、星尘（`display:none`）、星云漂移、换名动画（`animation:none` + `--out` 直接 `opacity:0`）。
 
 ---
 
 ## 8. 测试与预览
 
-### 8.1 五个测试套件（共 48 条，全部源码级断言，无需浏览器）
+### 8.1 八个测试套件（共 95 条，全部源码级断言，无需浏览器）
 
 ```bash
 node test/smoke-corner-shape.mjs    # 8 条：圆角必须配 corner-shape:round
-node test/smoke-slider-visual.mjs   # 19 条：刻度/星尘/渐变/调色板/量子
-node test/smoke-effort-levels.mjs   # 6 条：档位只认服务端 efforts[]，空档位按模型区分缓存
+node test/smoke-slider-visual.mjs   # 27 条：刻度/星尘/渐变/调色板/量子/主题别名/reduced-motion/弹层与页动画/搜索框/静态标题
+node test/smoke-effort-levels.mjs   # 8 条：档位只认服务端 efforts[]，空档位按模型区分缓存
 node test/smoke-level-mapping.mjs   # 9 条：档位 id → 固定槽位（不按第几档取名）
 node test/smoke-seat-compat.mjs     # 6 条：目录未就绪时让位、自愈立即重试且带配额
+node test/smoke-compat.mjs          # 11 条：运行时公开契约探测与错误标记
+node test/smoke-extension-slots.mjs # 8 条：官方 label/options/pane 子槽、角标与本地 outlet
+node test/smoke-official-actions.mjs # 18 条：pending/预览/提交 payload/最新意图合并/键盘焦点 ARIA/搜索/locale/退场计时/图标槽
 ```
 
 `smoke-seat-compat.mjs` 锁的是三件事：降级时必须 `degraded = true` 后抛错（不能吞成 `available:false`）、自愈定时器不能被静默失败卡死、`healKick()` 立即追赶且受 `HEAL_FAST_LIMIT` 配额约束。
 
-`smoke-slider-visual.mjs` 覆盖：刻度节点与 `data-on`、首末不画、粗细统一、像素吸附、六套视觉配色、星尘黄金比与哈希、无 canvas/rAF、时长与负延迟内联、能量曲线、reduced-motion、渐变右端锚定当前档、`fillPalette` 未被压暗、孤儿色板、Off 纯色、量子提速。
+`smoke-slider-visual.mjs` 覆盖：刻度节点与 `data-on`、首末不画、粗细统一、像素吸附、六套视觉与六套配色、星尘黄金比与哈希、无 canvas/rAF、时长与负延迟内联、能量曲线、reduced-motion（含新增控件过渡）、渐变右端锚定当前档、`fillPalette` 未被压暗、孤儿色板、Off 纯色、量子提速、鲸鱼娘/梁圣宿主 alias 重映射、options/pane/badge/error 新状态沿用主题变量、弹层开合与页切换动画、换名动画不含 blur、搜索框描边/focus-within、图片主题静态标题。`smoke-official-actions.mjs` 另外锁住 latest-wins 单飞队列、不锁控件、键盘焦点、触发器 ARIA、搜索分层、zh/en locale、popupPresent 退场计时与官方 settings.section.icon 注册。
 
 **写测试的坑**：断言切片要用 `source.indexOf('function EffortSlider')` 作右边界，不要用 `function EnergyLayer`——`QuantumLayer` 排在它后面，会切出空串导致断言假通过。加 `assert.ok(body.length > 2000)` 兜底。
 
@@ -528,7 +556,7 @@ preview/assets/*.webp     22 张立绘素材（构建时会内联进 client.js�
 
 1. 改 `lib/ui.js`（样式/组件）或 `plugin-client-body.js`（槽位/设置页）；
 2. `node --check lib/ui.js`（`plugin-client-body.js` 是被拼接的片段，`node --check` 会报 `Illegal return statement`，**属正常**）；
-3. 跑全部五个测试套件（§8.1，48 条）；
+3. 跑全部八个测试套件（§8.1，95 条）；
 4. `node tools/build-plugin.mjs` 重建 `client.js`；
 5. 复制 `client.js` + `package.json` 到 profile，校验两边 SHA256 一致；
 6. 刷新页面验收；
@@ -542,4 +570,4 @@ preview/assets/*.webp     22 张立绘素材（构建时会内联进 client.js�
 ## 变更记录
 
 - **v2.0（2026-10-20）**：按当前实现整体重写。删除 v1.x 中所有已作废内容——Host 数据层规范、三级能力瀑布、`settings.mutate` 单写者队列、YAML off 引号陷阱、`defaultEffort` 禁写、HTTP 路由契约、`effortVisual()` / `teff-star--a/b/c` 三层星层方案、看板任务表。新增：纯 UI 定位与边界、构建链、槽位注册与降级自愈、填充/文字取色分离、刻度分隔线与像素吸附、CSS 星尘规格、超椭圆 `corner-shape` 约束、测试与预览现状。
-- **v1.1（2026-10-15）**：吸收 `docs/review-notes.md` 评审 R1–R12（历史）。
+- **v1.1（2026-10-15）**：吸收 R1–R12 评审意见（旧评审记录已清理）。
